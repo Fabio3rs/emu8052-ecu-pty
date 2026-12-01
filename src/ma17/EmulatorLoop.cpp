@@ -31,6 +31,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -1748,9 +1749,13 @@ void run_emulator_loop(EmulatorLoopContext &context) {
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     pace_deadline - now);
             if (sleep_ns.count() > 50000) {
+#ifdef _WIN32
+                std::this_thread::sleep_for(sleep_ns);
+#else
                 ts.tv_sec = static_cast<time_t>(sleep_ns.count() / 1000000000LL);
                 ts.tv_nsec = static_cast<long>(sleep_ns.count() % 1000000000LL);
                 nanosleep(&ts, nullptr);
+#endif
             }
         }
     }

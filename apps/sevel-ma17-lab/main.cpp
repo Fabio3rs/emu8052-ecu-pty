@@ -167,7 +167,11 @@ void usage(const char *program) {
 
 int main(int argc, char **argv) {
     // Keep diagnostic records intact and timely when a launcher combines both streams.
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#else
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+#endif
     if (argc < 2) {
         usage(argv[0]);
         return 2;
@@ -194,7 +198,11 @@ int main(int argc, char **argv) {
     int ui_scale_percent = 0;
     ma17::verbose_diagnostics = false;
     // The calibration view reads the table bytes from the same ROM.
+#ifdef _WIN32
+    _putenv_s("SEVEL_ROM_PATH", argv[1]);
+#else
     setenv("SEVEL_ROM_PATH", argv[1], 1);
+#endif
     std::vector<std::string> harness_args{argv[0], argv[1], "--physical-crank"};
     for (int index = 2; index < argc; ++index) {
         const std::string option = argv[index];
