@@ -1243,6 +1243,14 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
     bool last_trigger_waiting = false;
     long long active_trigger_tick = -1;
     long long trigger_armed_tick = snapshot.tick;
+    // Normal trigger: the last triggered view, shown once no new crossing is
+    // found. While crossings keep coming the live history already holds that
+    // view, so only the metadata is recorded per crossing; the samples are
+    // copied once, when the crossing disappears (the analog retention keeps
+    // kNormalCaptureMarginTicks of history beyond the trigger search window,
+    // so they are still there). Copying the whole window (tens of thousands
+    // of snapshots) on every crossing dominated the frame time at WOT.
+    constexpr long long kNormalCaptureMarginTicks = 247500 + 990000;
     struct NormalTriggerCapture {
         long long armed_tick = -1;
         long long trigger_tick = -1;
@@ -1250,6 +1258,7 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
         long long end = 0;
         ma17::EmulatorSnapshot snapshot;
         std::vector<ma17::EmulatorSnapshot> history;
+        bool materialized = false;
     } normal_capture;
     std::array<long long, 2> scope_cursor_ticks{-1, -1};
     std::array<std::optional<DigitalScopeCursor>, 2> digital_cursors{};
@@ -2673,9 +2682,10 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
         const long long digital_scope_end_tick =
             digital_frozen ? frozen_digital_tick : displayed.tick;
         if (analog_scope && !analog_frozen) {
-            const long long retention = trigger_mode == TriggerMode::Off
-                                            ? analog_span_ticks
-                                            : 2LL * analog_span_ticks;
+            const long long retention =
+                trigger_mode == TriggerMode::Off
+                    ? analog_span_ticks
+                    : 2LL * analog_span_ticks + kNormalCaptureMarginTicks;
             const long long first_history_tick =
                 analog_navigation_end_tick
                     ? std::max(0LL, *analog_navigation_end_tick -
@@ -2749,10 +2759,13 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
                     (normal_capture.armed_tick != trigger_armed_tick ||
                      normal_capture.trigger_tick != *crossing ||
                      normal_capture.span != analog_span_ticks)) {
-                    normal_capture = {
-                        trigger_armed_tick,     *crossing,
-                        analog_span_ticks,      analog_scope_end_tick,
-                        analog_scope_displayed, {analog_history.begin(), analog_history.end()}};
+                    normal_capture.armed_tick = trigger_armed_tick;
+                    normal_capture.trigger_tick = *crossing;
+                    normal_capture.span = analog_span_ticks;
+                    normal_capture.end = analog_scope_end_tick;
+                    normal_capture.snapshot = analog_scope_displayed;
+                    normal_capture.history.clear(); // keeps capacity
+                    normal_capture.materialized = false;
                 }
                 if (trigger_mode == TriggerMode::Single) {
                     frozen_scope_snapshot = analog_scope_displayed;
@@ -2774,9 +2787,27 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
                     const bool retained =
                         normal_capture.armed_tick == trigger_armed_tick &&
                         normal_capture.span == analog_span_ticks;
+                    if (retained && !normal_capture.materialized) {
+                        // The view [end - span, end] plus the gap the scope
+                        // bridges before its first visible sample.
+                        const auto tick_less = [](const ma17::EmulatorSnapshot &sample,
+                                                  long long at) {
+                            return sample.tick < at;
+                        };
+                        const auto from = std::lower_bound(
+                            analog_history.begin(), analog_history.end(),
+                            normal_capture.end - normal_capture.span - 247500LL,
+                            tick_less);
+                        const auto to = std::upper_bound(
+                            from, analog_history.end(), normal_capture.end,
+                            [](long long at, const ma17::EmulatorSnapshot &sample) {
+                                return at < sample.tick;
+                            });
+                        normal_capture.history.assign(from, to);
+                        normal_capture.materialized = true;
+                    }
                     if (retained) {
-                        held_history = normal_capture.history;
-                        analog_history = held_history;
+                        analog_history = normal_capture.history;
                         analog_scope_displayed = normal_capture.snapshot;
                         analog_scope_end_tick = normal_capture.end;
                         active_trigger_tick = normal_capture.trigger_tick;
