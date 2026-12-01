@@ -1322,8 +1322,10 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
     };
     std::vector<SDL_Vertex> scene_vertices;
     std::vector<int> scene_indices;
-    constexpr std::size_t scene_batch_vertices = 8190;
+    constexpr std::size_t scene_batch_vertices = 24576;
     scene_vertices.reserve(scene_batch_vertices);
+    RecordingRenderer geometry;
+    RecordingRenderer secondary_geometry;
     gauges[0].m_max = static_cast<float>(profile::rpm.maximum);
     gauges[1].m_max = 90.0f;
     gauges[2].m_max = static_cast<float>(profile::lambda.maximum);
@@ -2865,7 +2867,6 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
             clutch_label, static_cast<unsigned>(displayed.ram47),
             displayed.tick);
         SDL_SetWindowTitle(window, title);
-        RecordingRenderer geometry;
         const LabLayout layout = layout_for(layout_state, width, height,
                                             analog_scope && scope_maximized);
         const float scene_x = layout.mechanical.x;
@@ -3046,8 +3047,34 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
         pulses[1].spark_strength = pulses[2].spark_strength = spark_glows[1];
         pulses[0].pin_strength = pulses[3].pin_strength = pin_glows[0];
         pulses[1].pin_strength = pulses[2].pin_strength = pin_glows[1];
-        RecordingRenderer secondary_geometry;
         const bool embedded_cad = cad_panel && view_mode == 4 && !show_help;
+        // Sub-pixel cull, applied while recording: with a 1:1 pixel mapping
+        // (no logical presentation, unit render scale, GPU rasterizer), a
+        // triangle whose bounding box holds no pixel centre (k + 0.5) covers
+        // no sample and is never rasterized, so dropping it leaves the image
+        // bit-identical (checked against SEVEL_SCENE_CULL=0 captures). ~80%
+        // of the donor scene's triangles fall in this class at typical pane
+        // sizes; skipping them saves storing each Triangle and its 3 SDL
+        // vertices copied twice (queue + present).
+        static const bool scene_cull_enabled = [] {
+            const char *value = std::getenv("SEVEL_SCENE_CULL");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        {
+            float render_scale_x = 0.0f, render_scale_y = 0.0f;
+            const bool scene_cull =
+                scene_cull_enabled && presentation_width == 0 &&
+                SDL_GetRenderScale(screen, &render_scale_x, &render_scale_y) &&
+                render_scale_x == 1.0f && render_scale_y == 1.0f &&
+                std::strcmp(SDL_GetRendererName(screen), "software") != 0;
+            // Pane origins must match the draw loop below: the longitudinal
+            // view is always on the left.
+            const float left_x = scene_x;
+            const float right_x = scene_x + pane_width;
+            geometry.set_pixel_cull(scene_cull, radial_view ? right_x : left_x);
+            secondary_geometry.set_pixel_cull(scene_cull,
+                                              radial_view ? left_x : right_x);
+        }
         if (radial_view) {
             render_sevel_radial_donor(geometry, displayed, pane_width,
                                       scene_height, meshes, {}, {},
@@ -3062,6 +3089,9 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
             render_sevel_radial_donor(secondary_geometry, displayed, pane_width,
                                       scene_height, meshes, {}, {},
                                       radial_camera, pulses, 1);
+        } else {
+            geometry.beginFrame({});
+            secondary_geometry.beginFrame({});
         }
         if (gpu_renderer && !cad_panel) {
             int gpu_width = 0;
@@ -3147,28 +3177,48 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
         SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
         SDL_GetRenderDrawBlendMode(screen, &previous_blend);
         SDL_SetRenderDrawBlendMode(screen, kSceneBlendMode);
+        // Sub-pixel triangles were already dropped while recording (see
+        // set_pixel_cull above); the offsets here must match those origins.
         for (std::size_t view = 0; view < views.size(); ++view) {
             const float offset_x =
-                scene_x + pane_width * static_cast<float>(view);
+                view == 0 ? scene_x : scene_x + pane_width;
             const PixelSpan span = pixel_span(offset_x, pane_width);
             const SDL_Rect clip{span.x, 0, span.w,
                                 static_cast<int>(std::lround(scene_height))};
             SDL_SetRenderClipRect(screen, &clip);
-            views[view]->for_each_triangle(
-                [&](const auto &points, const ysVector &color) {
-                    if (!geometry_ok)
-                        return;
-                    for (const auto &point : points) {
-                        SDL_Vertex vertex{};
-                        vertex.position = {offset_x + point.x, point.y};
-                        vertex.color = scene_fcolor(color);
-                        scene_vertices.push_back(vertex);
+            const auto &tris = views[view]->triangles();
+            const std::size_t total_tris = tris.size();
+            constexpr std::size_t batch_tris = scene_batch_vertices / 3;
+            int cached_call = -1;
+            SDL_FColor cached_color{};
+            for (std::size_t base = 0; base < total_tris && geometry_ok;
+                 base += batch_tris) {
+                const std::size_t chunk =
+                    std::min(batch_tris, total_tris - base);
+                scene_vertices.resize(chunk * 3);
+                SDL_Vertex *dst = scene_vertices.data();
+                const auto *src = tris.data() + base;
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    const auto &tri = src[i];
+                    if (tri.call != cached_call) {
+                        cached_call = tri.call;
+                        cached_color = scene_fcolor(tri.color);
                     }
-                    if (scene_vertices.size() == scene_batch_vertices)
-                        flush_geometry();
-                });
-            if (geometry_ok)
+                    dst[0] = {{offset_x + tri.points[0].x, tri.points[0].y},
+                              cached_color,
+                              {0.0f, 0.0f}};
+                    dst[1] = {{offset_x + tri.points[1].x, tri.points[1].y},
+                              cached_color,
+                              {0.0f, 0.0f}};
+                    dst[2] = {{offset_x + tri.points[2].x, tri.points[2].y},
+                              cached_color,
+                              {0.0f, 0.0f}};
+                    dst += 3;
+                }
+                scene_vertices.resize(
+                    static_cast<std::size_t>(dst - scene_vertices.data()));
                 flush_geometry();
+            }
         }
         SDL_SetRenderClipRect(screen, nullptr);
         SDL_SetRenderDrawBlendMode(screen, previous_blend);
