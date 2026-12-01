@@ -2,6 +2,7 @@
 // without gaps larger than the 250 ms the scopes treat as a break.
 #include "lab/SimSession.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -34,8 +35,20 @@ int main(int argc, char **argv) {
     session.set_speed(16.0);
     session.start();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60 + 2 * seconds);
-    while (!session.finished() && std::chrono::steady_clock::now() < deadline)
+    // A live reader that keeps the whole run in view must stay
+    // bounded (raw history + one compaction block + archived prefix) instead
+    // of retaining every raw snapshot, and its series must stay well formed.
+    lab::SimSession::SnapshotWindowCache live_cache;
+    std::size_t live_max = 0;
+    while (!session.finished() && std::chrono::steady_clock::now() < deadline) {
+        const auto live = session.snapshot_window(0, live_cache);
+        live_max = std::max(live_max, live.size());
+        for (std::size_t i = 1; i < live.size(); ++i) {
+            CHECK(live[i].tick > live[i - 1].tick);
+            CHECK(live[i].tick - live[i - 1].tick <= 247500);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     CHECK(session.finished());
     CHECK(!session.faulted());
 
@@ -63,6 +76,23 @@ int main(int argc, char **argv) {
     const auto tail = session.snapshot_window(window[window.size() / 2].tick);
     CHECK(!tail.empty() && tail.front().tick >= window[window.size() / 2].tick);
     CHECK(tail.back().tick == window.back().tick);
+    {
+        // The live cache holds a superset of the uncached window (raw samples
+        // newer than its last compaction), never more than one extra block.
+        const auto live = session.snapshot_window(0, live_cache);
+        std::size_t j = 0;
+        for (const auto &sample : window) {
+            while (j < live.size() && live[j].tick < sample.tick)
+                ++j;
+            CHECK(j < live.size() && live[j].tick == sample.tick &&
+                  live[j].rpm == sample.rpm);
+        }
+        CHECK(live.back().tick == window.back().tick);
+        CHECK(live.size() <= window.size() + 8192 + 4096);
+        std::printf("[LAB-RETENTION] live_cache now=%zu max=%zu uncached=%zu\n",
+                    live.size(), live_max, window.size());
+        CHECK(live_max <= window.size() + 8192 + 4096);
+    }
     lab::SimSession::SnapshotWindowCache cache;
     for (const long long start : {0LL, kStop / 2, kStop - 99000, kStop + 1, 0LL}) {
         const auto cached = session.snapshot_window(start, cache);

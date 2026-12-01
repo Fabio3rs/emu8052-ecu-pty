@@ -38,7 +38,7 @@ struct TrendPoint {
 void draw_lab_scope(
     const LayoutState &layout_state, SDL_Renderer *renderer, FontRenderer &font,
     int width, int height, long long tick,
-    const std::vector<ma17::EmulatorEvent> &events,
+    std::span<const ma17::EmulatorEvent> events,
     std::span<const ma17::EmulatorSnapshot> history,
     const std::array<bool, 4> &channels_visible, long long span_ticks,
     const std::array<std::optional<DigitalScopeCursor>, 2> &cursors,
