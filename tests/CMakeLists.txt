@@ -93,6 +93,9 @@ add_executable(lab_trace_geometry_test lab_trace_geometry_test.cpp
     ${PROJECT_SOURCE_DIR}/src/lab/TraceGeometry.cpp)
 target_link_libraries(lab_trace_geometry_test PRIVATE GTest::GTest GTest::Main)
 gtest_discover_tests(lab_trace_geometry_test)
+add_executable(lab_scope_extrema_index_test lab_scope_extrema_index_test.cpp)
+target_link_libraries(lab_scope_extrema_index_test PRIVATE GTest::GTest GTest::Main)
+gtest_discover_tests(lab_scope_extrema_index_test)
 if(ENABLE_SEVEL_MA17_LAB_GUI AND ENABLE_SEVEL_MA17_LAB)
     add_executable(lab_scene_color_test lab_scene_color_test.cpp)
     target_link_libraries(lab_scene_color_test PRIVATE GTest::GTest
