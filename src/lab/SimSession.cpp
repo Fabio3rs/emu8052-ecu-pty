@@ -731,15 +731,58 @@ std::vector<ma17::EmulatorEvent> SimSession::events() const {
     return event_window().events;
 }
 
-EventWindow SimSession::event_window() const {
+void SimSession::copy_event_window(EventWindow &window) const {
     std::lock_guard lock(events_mutex_);
-    EventWindow window;
     window.base_index = event_base_index_;
+    window.events.clear();
     window.events.reserve(events_.size());
     const auto head =
         events_.begin() + static_cast<std::ptrdiff_t>(event_head_);
     window.events.insert(window.events.end(), head, events_.end());
     window.events.insert(window.events.end(), events_.begin(), head);
+}
+
+void SimSession::update_event_mirror(EventMirror &mirror) const {
+    auto &buffer = mirror.buffer;
+    {
+        std::lock_guard lock(events_mutex_);
+        const std::size_t ring = events_.size();
+        const std::size_t available_end = event_base_index_ + ring;
+        const std::size_t mirrored_end = mirror.buffer_base + buffer.size();
+        const auto ring_at = [&](std::size_t absolute) -> const auto & {
+            return events_[(event_head_ + (absolute - event_base_index_)) % ring];
+        };
+        if (mirror.session != this || mirrored_end < event_base_index_ ||
+            mirrored_end > available_end) {
+            // First use or fell behind the ring: copy the whole window once.
+            if (buffer.capacity() < 2 * event_capacity_)
+                buffer.reserve(2 * event_capacity_);
+            buffer.clear();
+            const auto head =
+                events_.begin() + static_cast<std::ptrdiff_t>(event_head_);
+            buffer.insert(buffer.end(), head, events_.end());
+            buffer.insert(buffer.end(), events_.begin(), head);
+            mirror.buffer_base = event_base_index_;
+            mirror.session = this;
+        } else {
+            for (std::size_t index = mirrored_end; index < available_end;
+                 ++index)
+                buffer.push_back(ring_at(index));
+        }
+        mirror.base_index = event_base_index_;
+    }
+    mirror.head = mirror.base_index - mirror.buffer_base;
+    if (mirror.head >= event_capacity_) {
+        buffer.erase(buffer.begin(),
+                     buffer.begin() + static_cast<std::ptrdiff_t>(mirror.head));
+        mirror.buffer_base += mirror.head;
+        mirror.head = 0;
+    }
+}
+
+EventWindow SimSession::event_window() const {
+    EventWindow window;
+    copy_event_window(window);
     return window;
 }
 

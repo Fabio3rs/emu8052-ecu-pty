@@ -67,6 +67,24 @@ struct EventWindow {
     std::vector<ma17::EmulatorEvent> events;
 };
 
+// Per-reader mirror of the session's event ring, updated with only the
+// events appended since the previous update (O(new events) per frame instead
+// of copying the whole ring). events() is exactly what copy_event_window()
+// would return: the ring contents, oldest first, starting at base_index.
+struct EventMirror {
+    std::span<const ma17::EmulatorEvent> events() const {
+        return {buffer.data() + head, buffer.size() - head};
+    }
+    std::size_t base_index = 0; // absolute index of events()[0]
+    // Internal: buffer[0] has absolute index buffer_base; the window starts
+    // at buffer[head]; the prefix [0, head) is dropped in one move once it
+    // reaches the ring capacity (amortized O(1) per event).
+    std::vector<ma17::EmulatorEvent> buffer;
+    std::size_t buffer_base = 0;
+    std::size_t head = 0;
+    const void *session = nullptr;
+};
+
 struct IncrementalEvents {
     std::size_t next_index = 0;
     std::size_t base_index = 0;
@@ -139,6 +157,8 @@ class SimSession {
     }
     std::vector<ma17::EmulatorEvent> events() const;
     EventWindow event_window() const;
+    void copy_event_window(EventWindow &window) const;
+    void update_event_mirror(EventMirror &mirror) const;
     IncrementalEvents events_since(std::size_t from_index) const;
     std::vector<AppliedControl> control_history() const;
     unsigned long long event_overflow() const;

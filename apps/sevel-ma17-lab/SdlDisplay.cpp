@@ -458,7 +458,7 @@ bool save_scope_csv(const std::filesystem::path &path,
 }
 
 bool save_digital_scope_csv(const std::filesystem::path &path,
-                            const std::vector<ma17::EmulatorEvent> &events,
+                            std::span<const ma17::EmulatorEvent> events,
                             std::span<const ma17::EmulatorSnapshot> history,
                             long long first_tick, long long last_tick,
                             long long view_first_tick, long long view_last_tick,
@@ -1491,6 +1491,8 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
     const bool measure_fps = fps_setting ? std::strcmp(fps_setting, "0") != 0 : (session && ma17::verbose_diagnostics);
     Uint64 fps_start = 0, fps_interval = 0;
     unsigned long long measured_frames = 0, interval_frames = 0;
+    EventWindow event_window;
+    EventMirror event_mirror; // live session events, updated incrementally
     for (int frame = 0; running && (frame_limit <= 0 || frame < frame_limit);
          ++frame) {
         if (gpu_renderer && !cad_view.scene.parts.empty()) cad_view.pollReload(*gpu_renderer);
@@ -2643,12 +2645,19 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
             if (!load_user_override)
                 load_nm = displayed.applied_load_nm;
         }
-        EventWindow event_window;
-        if (session)
-            event_window = session->event_window();
-        else if (captured_events)
+        if (session) {
+            session->update_event_mirror(event_mirror);
+            event_window.base_index = event_mirror.base_index;
+        } else if (captured_events) {
+            event_window.base_index = 0;
             event_window.events = *captured_events;
-        const auto &events = event_window.events;
+        } else {
+            event_window.base_index = 0;
+            event_window.events.clear();
+        }
+        const std::span<const ma17::EmulatorEvent> events =
+            session ? event_mirror.events()
+                    : std::span<const ma17::EmulatorEvent>(event_window.events);
         std::span<const ma17::EmulatorSnapshot> digital_scope_history = frozen_digital_history;
         if (!analog_scope && !digital_frozen) {
             const long long first_history_tick =
@@ -2657,8 +2666,10 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
                 session ? session->snapshot_window(first_history_tick, digital_cache)
                         : std::span<const ma17::EmulatorSnapshot>(&displayed, 1);
         }
-        const auto &digital_events =
-            digital_frozen ? frozen_digital_events : events;
+        const std::span<const ma17::EmulatorEvent> digital_events =
+            digital_frozen
+                ? std::span<const ma17::EmulatorEvent>(frozen_digital_events)
+                : events;
         const long long digital_scope_end_tick =
             digital_frozen ? frozen_digital_tick : displayed.tick;
         if (analog_scope && !analog_frozen) {
