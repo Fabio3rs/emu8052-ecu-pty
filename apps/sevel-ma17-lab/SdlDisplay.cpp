@@ -3037,6 +3037,33 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
         pulses[0].pin_strength = pulses[3].pin_strength = pin_glows[0];
         pulses[1].pin_strength = pulses[2].pin_strength = pin_glows[1];
         const bool embedded_cad = cad_panel && view_mode == 4 && !show_help;
+        // Sub-pixel cull, applied while recording: with a 1:1 pixel mapping
+        // (no logical presentation, unit render scale, GPU rasterizer), a
+        // triangle whose bounding box holds no pixel centre (k + 0.5) covers
+        // no sample and is never rasterized, so dropping it leaves the image
+        // bit-identical (checked against SEVEL_SCENE_CULL=0 captures). ~80%
+        // of the donor scene's triangles fall in this class at typical pane
+        // sizes; skipping them saves storing each Triangle and its 3 SDL
+        // vertices copied twice (queue + present).
+        static const bool scene_cull_enabled = [] {
+            const char *value = std::getenv("SEVEL_SCENE_CULL");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        {
+            float render_scale_x = 0.0f, render_scale_y = 0.0f;
+            const bool scene_cull =
+                scene_cull_enabled && presentation_width == 0 &&
+                SDL_GetRenderScale(screen, &render_scale_x, &render_scale_y) &&
+                render_scale_x == 1.0f && render_scale_y == 1.0f &&
+                std::strcmp(SDL_GetRendererName(screen), "software") != 0;
+            // Pane origins must match the draw loop below: the longitudinal
+            // view is always on the left.
+            const float left_x = scene_x;
+            const float right_x = scene_x + pane_width;
+            geometry.set_pixel_cull(scene_cull, radial_view ? right_x : left_x);
+            secondary_geometry.set_pixel_cull(scene_cull,
+                                              radial_view ? left_x : right_x);
+        }
         if (radial_view) {
             render_sevel_radial_donor(geometry, displayed, pane_width,
                                       scene_height, meshes, {}, {},
@@ -3139,9 +3166,11 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
         SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
         SDL_GetRenderDrawBlendMode(screen, &previous_blend);
         SDL_SetRenderDrawBlendMode(screen, kSceneBlendMode);
+        // Sub-pixel triangles were already dropped while recording (see
+        // set_pixel_cull above); the offsets here must match those origins.
         for (std::size_t view = 0; view < views.size(); ++view) {
             const float offset_x =
-                scene_x + pane_width * static_cast<float>(view);
+                view == 0 ? scene_x : scene_x + pane_width;
             const PixelSpan span = pixel_span(offset_x, pane_width);
             const SDL_Rect clip{span.x, 0, span.w,
                                 static_cast<int>(std::lround(scene_height))};

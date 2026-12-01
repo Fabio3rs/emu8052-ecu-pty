@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Lifetime.hpp"
+#include "PixelCull.hpp"
 #include "renderer.h"
 #include "shaders.h"
 
@@ -19,10 +20,7 @@ namespace lab {
 
 class RecordingRenderer final : public Renderer {
   public:
-    struct Point {
-        float x;
-        float y;
-    };
+    using Point = ScreenPoint;
     struct Triangle {
         std::array<Point, 3> points{};
         ysVector color{};
@@ -59,6 +57,17 @@ class RecordingRenderer final : public Renderer {
     void setSceneViewport(float, float, float width, float height) override {
         width_ = width;
         height_ = height;
+    }
+
+    // Live SDL drawing only: drop triangles that cover no pixel centre once
+    // drawn at (origin_x + x, origin_y + y) on a 1:1 pixel grid by a GPU
+    // rasterizer (see triangle_covers_pixel_center). Off by default, so SVG
+    // export, tests and camera probes keep every triangle.
+    void set_pixel_cull(bool enabled, float origin_x = 0.0f,
+                        float origin_y = 0.0f) noexcept {
+        pixel_cull_ = enabled;
+        cull_origin_x_ = origin_x;
+        cull_origin_y_ = origin_y;
     }
 
     void uploadGeometry(const EngineSimVertex *vertices, int vertex_count,
@@ -118,13 +127,33 @@ class RecordingRenderer final : public Renderer {
                                         triangles_.capacity() * 2));
         // corners(face) -> std::array<Point, 3>. Triangles are appended
         // constructed once (a resize would zero-fill each before overwriting).
+        // With the pixel cull, a branch-free first pass compacts the kept
+        // face numbers (kept[n] = face; n += keep) and a second pass builds
+        // only those: a per-face "if (!keep) continue" mispredicts heavily.
         const auto append = [&](const auto &corners) {
             const auto push = [&](std::size_t face) {
                 const std::array<Point, 3> p = corners(face);
                 triangles_.push_back(Triangle{p, color, call_id, group_id});
             };
-            for (std::size_t face = 0; face < count; ++face)
-                push(face);
+            if (!pixel_cull_) {
+                for (std::size_t face = 0; face < count; ++face)
+                    push(face);
+                return;
+            }
+            const float ox = cull_origin_x_;
+            const float oy = cull_origin_y_;
+            if (kept_faces_.size() < count)
+                kept_faces_.resize(count);
+            std::uint32_t *const kept = kept_faces_.data();
+            std::size_t kept_count = 0;
+            for (std::size_t face = 0; face < count; ++face) {
+                const std::array<Point, 3> p = corners(face);
+                kept[kept_count] = static_cast<std::uint32_t>(face);
+                kept_count +=
+                    triangle_covers_pixel_center(p[0], p[1], p[2], ox, oy);
+            }
+            for (std::size_t i = 0; i < kept_count; ++i)
+                push(kept[i]);
         };
 
         const bool affine_unit_w =
@@ -350,8 +379,12 @@ class RecordingRenderer final : public Renderer {
     std::vector<std::string> groups_;
     std::vector<IndexRange> index_ranges_; // memo, reset by uploadGeometry
     std::vector<Point> projected_;         // per-draw scratch, never shrinks
+    std::vector<std::uint32_t> kept_faces_; // per-draw scratch, never shrinks
     int current_group_ = -1;
     bool all_unit_w_ = true;
+    bool pixel_cull_ = false;
+    float cull_origin_x_ = 0.0f;
+    float cull_origin_y_ = 0.0f;
 };
 
 } // namespace lab
