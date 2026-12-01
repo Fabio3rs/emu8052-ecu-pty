@@ -187,25 +187,48 @@ float trace_device_scale(SDL_Renderer *renderer) {
 
 // The single scope-trace path: a constant-width mesh with mitered joins,
 // beveled sharp corners and 16-bit-sized batches (lab::build_trace_mesh).
-void draw_trace_points(SDL_Renderer *renderer,
-                       std::span<const lab::TracePoint> points, SDL_Color color,
-                       float logical_width = 1.0f) {
+void draw_trace_points_scaled(SDL_Renderer *renderer,
+                              std::span<const lab::TracePoint> points,
+                              SDL_Color color, float device_scale,
+                              std::vector<SDL_Vertex> &vertices,
+                              std::vector<int> &indices,
+                              float logical_width = 1.0f) {
     const float width =
-        std::max(logical_width, 1.0f / trace_device_scale(renderer));
+        std::max(logical_width, 1.0f / std::max(device_scale, 0.001f));
     const SDL_FColor tint{static_cast<float>(color.r) / 255.0f,
                           static_cast<float>(color.g) / 255.0f,
                           static_cast<float>(color.b) / 255.0f,
                           static_cast<float>(color.a) / 255.0f};
-    for (const auto &batch : lab::build_trace_mesh(points, {width, 4.0f})) {
-        std::vector<SDL_Vertex> vertices;
-        vertices.reserve(batch.vertices.size());
-        for (const auto &v : batch.vertices)
-            vertices.push_back({{v.x, v.y}, tint, {0.0f, 0.0f}});
-        std::vector<int> indices(batch.indices.begin(), batch.indices.end());
+    // Reused across every trace of every frame: zero steady-state allocation.
+    thread_local lab::TraceMeshScratch mesh_scratch;
+    lab::build_trace_mesh_into(points, {width, 4.0f}, mesh_scratch);
+    for (const auto &batch : mesh_scratch.result()) {
+        const std::size_t vcount = batch.vertices.size();
+        vertices.resize(vcount);
+        SDL_Vertex *vdst = vertices.data();
+        const lab::TracePoint *vsrc = batch.vertices.data();
+        for (std::size_t i = 0; i < vcount; ++i)
+            vdst[i] = {{vsrc[i].x, vsrc[i].y}, tint, {0.0f, 0.0f}};
+        const std::size_t icount = batch.indices.size();
+        indices.resize(icount);
+        int *idst = indices.data();
+        const auto *isrc = batch.indices.data();
+        for (std::size_t i = 0; i < icount; ++i)
+            idst[i] = static_cast<int>(isrc[i]);
         SDL_RenderGeometry(renderer, nullptr, vertices.data(),
-                           static_cast<int>(vertices.size()), indices.data(),
-                           static_cast<int>(indices.size()));
+                           static_cast<int>(vcount), indices.data(),
+                           static_cast<int>(icount));
     }
+}
+
+void draw_trace_points(SDL_Renderer *renderer,
+                       std::span<const lab::TracePoint> points, SDL_Color color,
+                       float logical_width = 1.0f) {
+    thread_local std::vector<SDL_Vertex> vertices_scratch;
+    thread_local std::vector<int> indices_scratch;
+    draw_trace_points_scaled(renderer, points, color,
+                             trace_device_scale(renderer), vertices_scratch,
+                             indices_scratch, logical_width);
 }
 
 // Collects consecutive segments (each starting where the previous ended) into
@@ -214,7 +237,9 @@ void draw_trace_points(SDL_Renderer *renderer,
 class TraceBatcher {
   public:
     explicit TraceBatcher(SDL_Renderer *renderer EMU_LIFETIMEBOUND)
-        : renderer_(renderer) {}
+        : renderer_(renderer), device_scale_(trace_device_scale(renderer)) {
+        points_.reserve(256);
+    }
     TraceBatcher(const TraceBatcher &) = delete;
     TraceBatcher &operator=(const TraceBatcher &) = delete;
     ~TraceBatcher() { flush(); }
@@ -231,13 +256,20 @@ class TraceBatcher {
         points_.push_back({x1, y1});
     }
     void flush() {
-        if (!points_.empty())
-            draw_trace_points(renderer_, points_, color_);
+        if (!points_.empty()) {
+            // Batchers are created per draw call; share the SDL staging
+            // buffers so a new batcher does not regrow them every frame.
+            thread_local std::vector<SDL_Vertex> vertices_scratch;
+            thread_local std::vector<int> indices_scratch;
+            draw_trace_points_scaled(renderer_, points_, color_, device_scale_,
+                                     vertices_scratch, indices_scratch);
+        }
         points_.clear();
     }
 
   private:
     SDL_Renderer *renderer_;
+    float device_scale_ = 1.0f;
     SDL_Color color_{255, 255, 255, 255};
     std::vector<lab::TracePoint> points_;
 };

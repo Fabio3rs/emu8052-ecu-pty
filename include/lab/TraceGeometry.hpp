@@ -36,4 +36,28 @@ inline constexpr std::size_t kMaxBatchVertices = 65532;
 std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> points,
                                          const TraceStyle &style);
 
+struct TraceMeshVec {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+// Reusable buffers for build_trace_mesh_into: every vector keeps its capacity
+// between calls, so steady-state per-frame trace drawing performs no heap
+// allocation. Only batches[0, batch_count) hold the result of the last build.
+struct TraceMeshScratch {
+    std::vector<TracePoint> points;
+    std::vector<TraceMeshVec> direction;
+    std::vector<TraceMeshVec> normal;
+    std::vector<TraceBatch> batches;
+    std::size_t batch_count = 0;
+
+    std::span<const TraceBatch> result() const {
+        return {batches.data(), batch_count};
+    }
+};
+
+// Same mesh as build_trace_mesh, written into scratch.result().
+void build_trace_mesh_into(std::span<const TracePoint> points,
+                           const TraceStyle &style, TraceMeshScratch &scratch);
+
 } // namespace lab
