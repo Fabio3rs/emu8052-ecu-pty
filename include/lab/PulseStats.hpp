@@ -29,40 +29,46 @@ inline PulseStat last_pulse_stat(std::span<const ma17::EmulatorEvent> events,
                                  ma17::EmulatorEventType type,
                                  unsigned channel, long long up_to_tick,
                                  bool measure_high) {
-    struct Edge {
-        long long tick;
-        bool high;
-    };
-    std::vector<Edge> edges;
-    for (const auto &event : events) {
+    // Walks the matching edges newest-first and stops at the previous pulse
+    // start, so the cost no longer grows with the retained event window. With
+    // edges[] the matching edges oldest-first, this finds the largest i with
+    // edges[i-1] at `measure_high` and edges[i] not (the latest pulse), then
+    // the largest j < i-1 with edges[j] at the level and edges[j+1] not.
+    PulseStat stat;
+    bool have_newer = false;
+    bool newer_high = false;
+    long long newer_tick = 0;
+    long long start_tick = 0;
+    for (auto it = events.rbegin(); it != events.rend(); ++it) {
+        const auto &event = *it;
         if (event.type != type || event.tick > up_to_tick)
             continue;
         if (type == ma17::EmulatorEventType::IgnitionPin &&
             event.channel != channel)
             continue;
-        edges.push_back({event.tick, event.high});
-    }
-    PulseStat stat;
-    for (std::size_t i = edges.size(); i-- > 1;) {
-        if (edges[i].high == measure_high || edges[i - 1].high != measure_high)
-            continue;
-        stat.valid = true;
-        stat.width_ms =
-            static_cast<double>(edges[i].tick - edges[i - 1].tick) /
-            kPulseTicksPerMs;
-        for (std::size_t j = i - 1; j-- > 0;)
-            if (edges[j].high == measure_high && edges[j + 1].high != measure_high) {
-                stat.has_period = true;
-                stat.period_ms =
-                    static_cast<double>(edges[i - 1].tick - edges[j].tick) /
+        // (event, newer) is the consecutive edge pair (edges[k], edges[k+1]).
+        if (have_newer && event.high == measure_high &&
+            newer_high != measure_high) {
+            if (!stat.valid) {
+                stat.valid = true;
+                stat.width_ms =
+                    static_cast<double>(newer_tick - event.tick) /
                     kPulseTicksPerMs;
+                start_tick = event.tick;
+            } else {
+                stat.has_period = true;
+                stat.period_ms = static_cast<double>(start_tick - event.tick) /
+                                 kPulseTicksPerMs;
                 if (stat.period_ms > 0.0)
                     stat.duty_percent = 100.0 * stat.width_ms / stat.period_ms;
                 else
                     stat.has_period = false;
                 break;
             }
-        break;
+        }
+        have_newer = true;
+        newer_high = event.high;
+        newer_tick = event.tick;
     }
     return stat;
 }
