@@ -74,6 +74,11 @@
 #include <png.h>
 #endif
 
+// The analog scope index only reuses summaries across aligned compactions.
+static_assert(lab::SimSession::SnapshotWindowCache::kSpliceAlign %
+                  lab::kScopeChunkSize ==
+              0);
+
 namespace {
 
 

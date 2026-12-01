@@ -679,8 +679,33 @@ SimSession::snapshot_window(long long first_tick, SnapshotWindowCache &cache) co
                         snapshot_archive_.begin(), snapshot_archive_.end(),
                         samples[static_cast<std::size_t>(compact_begin)].tick,
                         tick_less);
-                    const auto to = std::lower_bound(
+                    auto to = std::lower_bound(
                         from, snapshot_archive_.end(), archive_limit, tick_less);
+                    // Leave up to a few dozen raw samples for the next block
+                    // so the block shrinks by a multiple of kSpliceAlign: the
+                    // scope index then shifts the tail's summaries instead of
+                    // recomputing them.
+                    constexpr std::ptrdiff_t kAlign =
+                        SnapshotWindowCache::kSpliceAlign;
+                    std::ptrdiff_t end = compact_end;
+                    auto end_to = to;
+                    const auto removed = [&] {
+                        return (end - compact_begin) - (end_to - from);
+                    };
+                    while (removed() > 0 && removed() % kAlign != 0 &&
+                           compact_end - end < 4 * kAlign) {
+                        --end;
+                        const long long tick =
+                            samples[static_cast<std::size_t>(end)].tick;
+                        while (end_to != from && std::prev(end_to)->tick >= tick)
+                            --end_to;
+                    }
+                    if (end < compact_end && removed() > 0 &&
+                        removed() % kAlign == 0) {
+                        archive_limit = samples[static_cast<std::size_t>(end)].tick;
+                        compact_end = end;
+                        to = end_to;
+                    }
                     cache.archive_scratch.assign(from, to);
                     cache.archived_through_tick = archive_limit;
                 } else {

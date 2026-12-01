@@ -141,6 +141,10 @@ class SimSession {
         bool replaced_subset = false;
         std::size_t replaced_end = 0;
         std::size_t replaced_count = 0;
+        // Compactions shrink the storage by a multiple of this when they can
+        // (lab::kScopeChunkSize divides it), so the scope's chunked index keeps
+        // the summaries of the samples that only moved.
+        static constexpr std::size_t kSpliceAlign = 64;
         std::vector<ma17::EmulatorSnapshot> archive_scratch;
     };
     // The view stays valid until this reader next updates its own cache.
