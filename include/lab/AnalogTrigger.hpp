@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "lab/EventRange.hpp"
 #include "ma17/EmulatorEvent.hpp"
 #include "ma17/EmulatorSnapshot.hpp"
 
@@ -57,14 +58,9 @@ find_event_trigger(std::span<const ma17::EmulatorEvent> events,
                    TriggerOccurrence occurrence = TriggerOccurrence::Latest) {
     if (first_tick > last_tick)
         return std::nullopt;
-    std::optional<long long> latest;
-    for (const auto &event : events) {
-        if (event.tick < first_tick)
-            continue;
-        if (event.tick > last_tick)
-            break;
+    const auto matches = [&](const ma17::EmulatorEvent &event) {
         const bool pin_edge = event.high == (slope == TriggerSlope::Rising);
-        const bool matched =
+        return
             (source == EventTriggerSource::Ignition0 &&
              event.type == ma17::EmulatorEventType::IgnitionPin &&
              event.channel == 0 && pin_edge) ||
@@ -79,13 +75,20 @@ find_event_trigger(std::span<const ma17::EmulatorEvent> events,
             (source == EventTriggerSource::Spark23 &&
              event.type == ma17::EmulatorEventType::Spark &&
              event.pair_index == 1);
-        if (matched) {
-            latest = event.tick;
-            if (occurrence == TriggerOccurrence::First)
-                return latest;
-        }
+    };
+    // Events are ordered by tick (see events_in_tick_range): the first match
+    // from the front, or the latest from the back, ends the search.
+    const auto range = events_in_tick_range(events, first_tick, last_tick);
+    if (occurrence == TriggerOccurrence::First) {
+        const auto found = std::find_if(range.begin(), range.end(), matches);
+        if (found != range.end())
+            return found->tick;
+        return std::nullopt;
     }
-    return latest;
+    const auto found = std::find_if(range.rbegin(), range.rend(), matches);
+    if (found != range.rend())
+        return found->tick;
+    return std::nullopt;
 }
 
 // Crossings are timestamped at the first source sample on the new side of
