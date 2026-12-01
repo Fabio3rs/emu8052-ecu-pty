@@ -17,6 +17,7 @@
 #include "lab/LabLayout.hpp"
 #include "lab/ScopeCursor.hpp"
 #include "lab/ScopeDecimation.hpp"
+#include "lab/ScopeExtremaIndex.hpp"
 #include "lab/SevelInstrumentProfile.hpp"
 #include "lab/SevelTransmission.hpp"
 #include "lab/CylinderLabels.hpp"
@@ -34,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <span>
@@ -187,25 +189,48 @@ float trace_device_scale(SDL_Renderer *renderer) {
 
 // The single scope-trace path: a constant-width mesh with mitered joins,
 // beveled sharp corners and 16-bit-sized batches (lab::build_trace_mesh).
-void draw_trace_points(SDL_Renderer *renderer,
-                       std::span<const lab::TracePoint> points, SDL_Color color,
-                       float logical_width = 1.0f) {
+void draw_trace_points_scaled(SDL_Renderer *renderer,
+                              std::span<const lab::TracePoint> points,
+                              SDL_Color color, float device_scale,
+                              std::vector<SDL_Vertex> &vertices,
+                              std::vector<int> &indices,
+                              float logical_width = 1.0f) {
     const float width =
-        std::max(logical_width, 1.0f / trace_device_scale(renderer));
+        std::max(logical_width, 1.0f / std::max(device_scale, 0.001f));
     const SDL_FColor tint{static_cast<float>(color.r) / 255.0f,
                           static_cast<float>(color.g) / 255.0f,
                           static_cast<float>(color.b) / 255.0f,
                           static_cast<float>(color.a) / 255.0f};
-    for (const auto &batch : lab::build_trace_mesh(points, {width, 4.0f})) {
-        std::vector<SDL_Vertex> vertices;
-        vertices.reserve(batch.vertices.size());
-        for (const auto &v : batch.vertices)
-            vertices.push_back({{v.x, v.y}, tint, {0.0f, 0.0f}});
-        std::vector<int> indices(batch.indices.begin(), batch.indices.end());
+    // Reused across every trace of every frame: zero steady-state allocation.
+    thread_local lab::TraceMeshScratch mesh_scratch;
+    lab::build_trace_mesh_into(points, {width, 4.0f}, mesh_scratch);
+    for (const auto &batch : mesh_scratch.result()) {
+        const std::size_t vcount = batch.vertices.size();
+        vertices.resize(vcount);
+        SDL_Vertex *vdst = vertices.data();
+        const lab::TracePoint *vsrc = batch.vertices.data();
+        for (std::size_t i = 0; i < vcount; ++i)
+            vdst[i] = {{vsrc[i].x, vsrc[i].y}, tint, {0.0f, 0.0f}};
+        const std::size_t icount = batch.indices.size();
+        indices.resize(icount);
+        int *idst = indices.data();
+        const auto *isrc = batch.indices.data();
+        for (std::size_t i = 0; i < icount; ++i)
+            idst[i] = static_cast<int>(isrc[i]);
         SDL_RenderGeometry(renderer, nullptr, vertices.data(),
-                           static_cast<int>(vertices.size()), indices.data(),
-                           static_cast<int>(indices.size()));
+                           static_cast<int>(vcount), indices.data(),
+                           static_cast<int>(icount));
     }
+}
+
+void draw_trace_points(SDL_Renderer *renderer,
+                       std::span<const lab::TracePoint> points, SDL_Color color,
+                       float logical_width = 1.0f) {
+    thread_local std::vector<SDL_Vertex> vertices_scratch;
+    thread_local std::vector<int> indices_scratch;
+    draw_trace_points_scaled(renderer, points, color,
+                             trace_device_scale(renderer), vertices_scratch,
+                             indices_scratch, logical_width);
 }
 
 // Collects consecutive segments (each starting where the previous ended) into
@@ -214,7 +239,9 @@ void draw_trace_points(SDL_Renderer *renderer,
 class TraceBatcher {
   public:
     explicit TraceBatcher(SDL_Renderer *renderer EMU_LIFETIMEBOUND)
-        : renderer_(renderer) {}
+        : renderer_(renderer), device_scale_(trace_device_scale(renderer)) {
+        points_.reserve(256);
+    }
     TraceBatcher(const TraceBatcher &) = delete;
     TraceBatcher &operator=(const TraceBatcher &) = delete;
     ~TraceBatcher() { flush(); }
@@ -231,13 +258,20 @@ class TraceBatcher {
         points_.push_back({x1, y1});
     }
     void flush() {
-        if (!points_.empty())
-            draw_trace_points(renderer_, points_, color_);
+        if (!points_.empty()) {
+            // Batchers are created per draw call; share the SDL staging
+            // buffers so a new batcher does not regrow them every frame.
+            thread_local std::vector<SDL_Vertex> vertices_scratch;
+            thread_local std::vector<int> indices_scratch;
+            draw_trace_points_scaled(renderer_, points_, color_, device_scale_,
+                                     vertices_scratch, indices_scratch);
+        }
         points_.clear();
     }
 
   private:
     SDL_Renderer *renderer_;
+    float device_scale_ = 1.0f;
     SDL_Color color_{255, 255, 255, 255};
     std::vector<lab::TracePoint> points_;
 };
@@ -561,8 +595,431 @@ std::optional<double> analog_scope_value(const ma17::EmulatorSnapshot &sample,
         value = signal == 0 ? sample.lambda : sample.lambda_voltage_v;
         break;
     }
-    return std::isfinite(value) ? std::optional<double>{value} : std::nullopt;
+    return scope_value_is_finite(value) ? std::optional<double>{value}
+                                        : std::nullopt;
 }
+
+namespace {
+
+inline bool read_adc_voltage_fast(const ma17::EmulatorSnapshot &sample,
+                                  std::size_t channel, double &out) noexcept {
+    const auto &adc = sample.adc_last_conversion[channel];
+    if (!adc.sampled || !adc.voltage_available ||
+        adc.tick > static_cast<uint64_t>(sample.tick) ||
+        static_cast<uint64_t>(sample.tick) - adc.tick > 99000)
+        return false;
+    out = adc.pin_voltage_v;
+    return scope_value_is_finite(out);
+}
+
+inline bool read_preview_channel_fast(const ma17::EmulatorSnapshot &sample,
+                                      int preview, double &out) noexcept {
+    switch (preview) {
+    case 1:
+        if (!sample.tps_available)
+            return false;
+        out = sample.tps_track1_v;
+        return scope_value_is_finite(out);
+    case 2:
+        if (!sample.thermal_available)
+            return false;
+        out = sample.coolant_c;
+        return scope_value_is_finite(out);
+    case 3:
+        if (!sample.intake_available)
+            return false;
+        out = sample.manifold_pressure_pa * 0.001;
+        return scope_value_is_finite(out);
+    case 4:
+        if (!sample.crank_available)
+            return false;
+        out = sample.rpm;
+        return scope_value_is_finite(out);
+    case 5:
+        if (!sample.intake_available)
+            return false;
+        out = sample.fuel_film_kg * 1e6;
+        return scope_value_is_finite(out);
+    case 6:
+        return read_adc_voltage_fast(sample, 0, out);
+    case 7:
+        return read_adc_voltage_fast(sample, 1, out);
+    case 8:
+        return read_adc_voltage_fast(sample, 2, out);
+    case 9:
+        if (!sample.battery_supply_available)
+            return false;
+        out = sample.battery_supply_v;
+        return scope_value_is_finite(out);
+    case 10:
+        if (!sample.idle_bridge_candidate)
+            return false;
+        out = sample.idle_stem_m * 1000.0;
+        return scope_value_is_finite(out);
+    default:
+        if (!sample.crank_available || !sample.exhaust_sample_available)
+            return false;
+        out = sample.lambda;
+        return scope_value_is_finite(out);
+    }
+}
+
+// Decimate all visible preview cards in a single linear pass over the visible
+// snapshot window so each EmulatorSnapshot is fetched into L1 cache only once.
+void decimate_preview_cards_single_pass(
+    std::span<const ma17::EmulatorSnapshot> samples, long long first_tick,
+    long long last_tick, const std::array<int, 11> &columns, int card_count,
+    long long max_gap_ticks,
+    std::array<std::vector<std::size_t>, 11> &outputs) {
+    for (int p = 0; p < card_count; ++p)
+        outputs[static_cast<std::size_t>(p)].clear();
+    if (card_count <= 0 || last_tick < first_tick || samples.empty())
+        return;
+    const double span =
+        static_cast<double>(std::max(1LL, last_tick - first_tick));
+    std::array<ScopeBucketState, 11> states{};
+    for (int p = 0; p < card_count; ++p) {
+        const int cols = columns[static_cast<std::size_t>(p)];
+        auto &st = states[static_cast<std::size_t>(p)];
+        st.max_col = cols - 1;
+        st.col_scale = static_cast<double>(cols) / span;
+        auto &out = outputs[static_cast<std::size_t>(p)];
+        const std::size_t want = std::min<std::size_t>(
+            samples.size(), static_cast<std::size_t>(cols) * 4U + 8U);
+        if (out.capacity() < want)
+            out.reserve(want);
+    }
+    const std::size_t count = samples.size();
+    const ma17::EmulatorSnapshot *const data = samples.data();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto &sample = data[index];
+        const long long tick = sample.tick;
+        if (tick < first_tick || tick > last_tick)
+            continue;
+        const double rel_tick = static_cast<double>(tick - first_tick);
+        for (int p = 0; p < card_count; ++p) {
+            double v = 0.0;
+            auto &st = states[static_cast<std::size_t>(p)];
+            auto &out = outputs[static_cast<std::size_t>(p)];
+            if (read_preview_channel_fast(sample, p, v))
+                st.push_valid(index, tick, rel_tick, v, max_gap_ticks, out);
+            else
+                st.push_invalid(index, out);
+        }
+    }
+    for (int p = 0; p < card_count; ++p)
+        states[static_cast<std::size_t>(p)].flush(
+            outputs[static_cast<std::size_t>(p)]);
+}
+
+template <typename Extractor>
+void decimate_fast_into(std::span<const ma17::EmulatorSnapshot> samples,
+                        long long first_tick, long long last_tick, int columns,
+                        long long max_gap_ticks, Extractor &&extract,
+                        std::vector<std::size_t> &out) {
+    out.clear();
+    if (columns <= 0 || last_tick < first_tick || samples.empty())
+        return;
+    const std::size_t want = std::min<std::size_t>(
+        samples.size(), static_cast<std::size_t>(columns) * 4U + 8U);
+    if (out.capacity() < want)
+        out.reserve(want);
+    const double span =
+        static_cast<double>(std::max(1LL, last_tick - first_tick));
+    ScopeBucketState st{};
+    st.max_col = columns - 1;
+    st.col_scale = static_cast<double>(columns) / span;
+    const std::size_t count = samples.size();
+    const ma17::EmulatorSnapshot *const data = samples.data();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto &sample = data[index];
+        const long long tick = sample.tick;
+        if (tick < first_tick || tick > last_tick)
+            continue;
+        double v = 0.0;
+        if (extract(sample, v))
+            st.push_valid(index, tick, static_cast<double>(tick - first_tick),
+                          v, max_gap_ticks, out);
+        else
+            st.push_invalid(index, out);
+    }
+    st.flush(out);
+}
+
+// Hoist (group, signal) dispatch out of the hot sample loop: calls
+// run(extractor) once with a specialized, branch-minimal extractor
+// bool(const EmulatorSnapshot &, double &) for that trace.
+template <typename Run>
+void with_analog_extractor(int group, std::size_t signal, Run &&run) {
+    switch (group) {
+    case 1:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.tps_available &&
+                       scope_value_is_finite(v = s.tps_track1_v);
+            });
+        else if (signal == 1)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.tps_available &&
+                       scope_value_is_finite(v = s.tps_track2_v);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.throttle_available &&
+                       scope_value_is_finite(
+                           v = s.throttle_angle_rad * 57.29577951308232);
+            });
+        return;
+    case 2:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.thermal_available &&
+                       scope_value_is_finite(v = s.coolant_c);
+            });
+        else if (signal == 1)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.thermal_available &&
+                       scope_value_is_finite(v = s.intake_air_c);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.thermal_available &&
+                       scope_value_is_finite(
+                           v = s.thermostat_open_fraction * 100.0);
+            });
+        return;
+    case 3:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.intake_available &&
+                       scope_value_is_finite(v = s.manifold_pressure_pa * 0.001);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.intake_available &&
+                       scope_value_is_finite(v = s.air_in_kg_s * 1000.0);
+            });
+        return;
+    case 4:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.crank_available && scope_value_is_finite(v = s.rpm);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.crank_available &&
+                       scope_value_is_finite(v = s.applied_load_nm);
+            });
+        return;
+    case 5:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.intake_available &&
+                       scope_value_is_finite(v = s.fuel_film_kg * 1e6);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.intake_available &&
+                       scope_value_is_finite(v = s.fuel_vapor_kg * 1e6);
+            });
+        return;
+    case 10:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.idle_bridge_candidate &&
+                       scope_value_is_finite(v = s.idle_stem_m * 1000.0);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                if (!s.throttle_available)
+                    return false;
+                v = s.idle_contact_closed ? 1.0 : 0.0;
+                return true;
+            });
+        return;
+    case 9:
+        if (signal == 0) {
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.battery_supply_available &&
+                       scope_value_is_finite(v = s.battery_supply_v);
+            });
+            return;
+        }
+        [[fallthrough]];
+    case 6:
+    case 7:
+    case 8: {
+        const std::size_t ch =
+            static_cast<std::size_t>(adc_scope_channel(group, signal));
+        run([ch](const ma17::EmulatorSnapshot &s, double &v) {
+            return read_adc_voltage_fast(s, ch, v);
+        });
+        return;
+    }
+    default:
+        if (signal == 0)
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.crank_available && s.exhaust_sample_available &&
+                       scope_value_is_finite(v = s.lambda);
+            });
+        else
+            run([](const ma17::EmulatorSnapshot &s, double &v) {
+                return s.crank_available &&
+                       scope_value_is_finite(v = s.lambda_voltage_v);
+            });
+        return;
+    }
+}
+
+
+void decimate_analog_signal_into(
+    std::span<const ma17::EmulatorSnapshot> samples, long long first_tick,
+    long long last_tick, int columns, long long max_gap_ticks, int group,
+    std::size_t signal, std::vector<std::size_t> &out) {
+    if (signal >= analog_scope_signal_count(group)) {
+        out.clear();
+        return;
+    }
+    with_analog_extractor(group, signal, [&](auto &&extract) {
+        decimate_fast_into(samples, first_tick, last_tick, columns,
+                           max_gap_ticks, extract, out);
+    });
+}
+
+// ---- Chunked SoA extrema index over the analog scope history ----
+
+inline constexpr std::size_t kAnalogScopeChannels = 24;
+
+// Flat channel id of (group, signal): groups 1 and 2 carry 3 signals, the
+// other nine groups 2, so ids run 0..23; preview card p is channel (p, 0).
+constexpr std::size_t analog_channel_id(int group, std::size_t signal) {
+    return group <= 0   ? signal
+           : group == 1 ? 2U + signal
+           : group == 2 ? 5U + signal
+                        : 8U + static_cast<std::size_t>(group - 3) * 2U + signal;
+}
+
+using AnalogScopeIndex = ScopeExtremaIndex<kAnalogScopeChannels>;
+using AnalogExtractFn = bool (*)(const ma17::EmulatorSnapshot &, double &);
+
+template <int Group, std::size_t Signal>
+bool analog_extract_thunk(const ma17::EmulatorSnapshot &sample, double &out) {
+    bool valid = false;
+    with_analog_extractor(Group, Signal, [&](auto &&extract) {
+        valid = extract(sample, out);
+    });
+    return valid;
+}
+
+template <int Group, std::size_t Signal>
+constexpr void register_extractor(
+    std::array<AnalogExtractFn, kAnalogScopeChannels> &table) {
+    table[analog_channel_id(Group, Signal)] =
+        &analog_extract_thunk<Group, Signal>;
+}
+
+// Function-pointer table (one direct call per channel per ingested sample).
+const std::array<AnalogExtractFn, kAnalogScopeChannels> &analog_extractors() {
+    static const std::array<AnalogExtractFn, kAnalogScopeChannels> table = [] {
+        std::array<AnalogExtractFn, kAnalogScopeChannels> t{};
+        register_extractor<0, 0>(t);
+        register_extractor<0, 1>(t);
+        register_extractor<1, 0>(t);
+        register_extractor<1, 1>(t);
+        register_extractor<1, 2>(t);
+        register_extractor<2, 0>(t);
+        register_extractor<2, 1>(t);
+        register_extractor<2, 2>(t);
+        register_extractor<3, 0>(t);
+        register_extractor<3, 1>(t);
+        register_extractor<4, 0>(t);
+        register_extractor<4, 1>(t);
+        register_extractor<5, 0>(t);
+        register_extractor<5, 1>(t);
+        register_extractor<6, 0>(t);
+        register_extractor<6, 1>(t);
+        register_extractor<7, 0>(t);
+        register_extractor<7, 1>(t);
+        register_extractor<8, 0>(t);
+        register_extractor<8, 1>(t);
+        register_extractor<9, 0>(t);
+        register_extractor<9, 1>(t);
+        register_extractor<10, 0>(t);
+        register_extractor<10, 1>(t);
+        return t;
+    }();
+    return table;
+}
+
+void fill_analog_channels(const ma17::EmulatorSnapshot &sample, double *row) {
+    const auto &extractors = analog_extractors();
+    for (std::size_t channel = 0; channel < kAnalogScopeChannels; ++channel) {
+        double v = 0.0;
+        row[channel] = extractors[channel](sample, v)
+                           ? v
+                           : std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+// Opt-in self check (SEVEL_SCOPE_INDEX_CHECK=1): every indexed decimation is
+// compared with the brute-force scan and mismatches are reported on stderr.
+bool scope_index_check_enabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("SEVEL_SCOPE_INDEX_CHECK");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+void check_scope_index_decimation(
+    std::span<const ma17::EmulatorSnapshot> visible, long long first_tick,
+    long long last_tick, int columns, int group, std::size_t signal,
+    const std::vector<std::size_t> &indexed) {
+    thread_local std::vector<std::size_t> expected;
+    thread_local unsigned long long checks = 0;
+    thread_local unsigned long long mismatches = 0;
+    decimate_analog_signal_into(visible, first_tick, last_tick, columns,
+                                247500LL, group, signal, expected);
+    ++checks;
+    if (expected != indexed) {
+        ++mismatches;
+        std::fprintf(stderr,
+                     "[SCOPE-INDEX] MISMATCH group=%d signal=%zu samples=%zu "
+                     "columns=%d expected=%zu indexed=%zu (%llu/%llu)\n",
+                     group, signal, visible.size(), columns, expected.size(),
+                     indexed.size(), mismatches, checks);
+    } else if ((checks & 1023ULL) == 0) {
+        std::fprintf(stderr, "[SCOPE-INDEX] ok checks=%llu mismatches=%llu\n",
+                     checks, mismatches);
+    }
+}
+
+// Decimation of one (group, signal) trace over `visible`, served by the
+// chunked index when the view is backed by an indexed storage.
+struct AnalogScopeDecimator {
+    std::span<const ma17::EmulatorSnapshot> visible;
+    const AnalogScopeIndex *index = nullptr; // null: brute-force scan
+    std::size_t begin = 0;                   // storage offset of visible[0]
+    long long first_tick = 0;
+    long long last_tick = 0;
+
+    void operator()(int columns, int group, std::size_t signal,
+                    std::vector<std::size_t> &out) const {
+        if (!index || signal >= analog_scope_signal_count(group)) {
+            decimate_analog_signal_into(visible, first_tick, last_tick,
+                                        columns, 247500LL, group, signal, out);
+            return;
+        }
+        index->decimate(begin, begin + visible.size(), first_tick, last_tick,
+                        columns, 247500LL, analog_channel_id(group, signal),
+                        out);
+        if (scope_index_check_enabled())
+            check_scope_index_decimation(visible, first_tick, last_tick,
+                                         columns, group, signal, out);
+    }
+};
+
+} // namespace
 
 std::optional<ScopeAxisRanges>
 fit_analog_scope_axes(std::span<const ma17::EmulatorSnapshot> history,
@@ -1046,7 +1503,8 @@ void draw_lab_analog_scope(
     const std::array<long long, 2> &cursor_ticks, long long view_end_tick,
     long long trigger_tick, const char *trigger_status, std::size_t raw_evicted,
     std::size_t archive_evicted, bool maximized, DisplayUnits units,
-    int focus_cylinder, const ScopeAxisRanges *fitted_axes) {
+    int focus_cylinder, const ScopeAxisRanges *fitted_axes,
+    const AnalogScopeHistorySource *history_source) {
     TraceBatcher batch(renderer);
     if (width < 200 || height < 200)
         return;
@@ -1074,6 +1532,36 @@ void draw_lab_analog_scope(
         [](long long tick, const auto &sample) { return tick < sample.tick; });
     const std::size_t visible_samples =
         static_cast<std::size_t>(std::distance(first_visible, after_visible));
+    // Chunked extrema index of the backing storage, updated with only the
+    // samples appended since the previous frame.
+    thread_local AnalogScopeIndex scope_index;
+    AnalogScopeDecimator decimate{{first_visible, after_visible},
+                                  nullptr,
+                                  0,
+                                  first_tick,
+                                  view_end_tick};
+    if (history_source && history_source->owner &&
+        !history_source->storage.empty()) {
+        const ma17::EmulatorSnapshot *const base =
+            history_source->storage.data();
+        const ma17::EmulatorSnapshot *const base_end =
+            base + history_source->storage.size();
+        const ma17::EmulatorSnapshot *const visible_data =
+            decimate.visible.data();
+        const std::less_equal<const ma17::EmulatorSnapshot *> le;
+        if (le(base, visible_data) &&
+            le(visible_data + visible_samples, base_end)) {
+            scope_index.sync(history_source->storage, history_source->owner,
+                             history_source->revision,
+                             history_source->stable_prefix,
+                             fill_analog_channels,
+                             ScopeIndexSplice{history_source->replaced_subset,
+                                              history_source->replaced_end,
+                                              history_source->replaced_count});
+            decimate.index = &scope_index;
+            decimate.begin = static_cast<std::size_t>(visible_data - base);
+        }
+    }
     const auto readout_index =
         frozen ? nearest_scope_sample(history, view_end_tick, first_tick,
                                       view_end_tick)
@@ -1094,7 +1582,12 @@ void draw_lab_analog_scope(
         view_end_tick - last_sample_tick > visible_ticks / 20;
     long long min_interval = std::numeric_limits<long long>::max();
     long long max_interval = 0;
-    if (visible_samples > 1) {
+    if (decimate.index) {
+        const auto range = decimate.index->intervals(
+            decimate.begin, decimate.begin + visible_samples);
+        min_interval = range.min_interval;
+        max_interval = range.max_interval;
+    } else if (visible_samples > 1) {
         for (auto next = std::next(first_visible); next != after_visible;
              ++next) {
             const long long interval = next->tick - std::prev(next)->tick;
@@ -1198,6 +1691,9 @@ void draw_lab_analog_scope(
                   fitted_axes ? "Y:RESET" : "FIT Y", kAccent,
                   kTextSmall * scale);
     }
+    const std::span<const ma17::EmulatorSnapshot> visible_history(
+        first_visible, after_visible);
+    thread_local std::vector<std::size_t> selected_scratch;
     if (panel.h < 145.0f) {
         auto spec = display_profile(analog_scope_instrument(group, 0), units);
         if (fitted_axes) {
@@ -1217,20 +1713,17 @@ void draw_lab_analog_scope(
                   {200, 144, 232, 255}, kTextSmall * scale);
         SDL_SetRenderDrawColor(renderer, 45, 58, 66, 255);
         SDL_RenderRect(renderer, &plot);
-        const auto selected = decimate_scope_samples(
-            history, first_tick, view_end_tick,
-            std::max(1, static_cast<int>(plot.w)), 247500LL,
-            [group](const ma17::EmulatorSnapshot &sample) {
-                return analog_scope_value(sample, group, 0);
-            });
+        decimate(std::max(1, static_cast<int>(plot.w)), group, 0,
+                 selected_scratch);
         bool connected = false;
         SDL_FPoint previous{};
         long long previous_tick = 0;
         SDL_SetRenderDrawColor(renderer, 200, 144, 232, 255);
-        for (const std::size_t index : selected) {
-            const auto &sample = history[index];
+        const bool is_adc = adc_scope_channel(group, 0) >= 0;
+        for (const std::size_t index : selected_scratch) {
+            const auto &sample = visible_history[index];
             const double value = value_of(sample, 0);
-            if (!std::isfinite(value)) {
+            if (!scope_value_is_finite(value)) {
                 connected = false;
                 continue;
             }
@@ -1243,7 +1736,7 @@ void draw_lab_analog_scope(
                 plot.y + plot.h * (1.0f - fraction)};
             if (connected && sample.tick > previous_tick &&
                 sample.tick - previous_tick <= 247500LL) {
-                if (adc_scope_channel(group, 0) >= 0) {
+                if (is_adc) {
                     batch.segment(previous.x, previous.y, point.x, previous.y);
                     batch.segment(point.x, previous.y, point.x, point.y);
                 } else {
@@ -1257,11 +1750,59 @@ void draw_lab_analog_scope(
         }
         return;
     }
+    std::array<SDL_FRect, 11> preview_cards{};
+    std::array<int, 11> preview_columns{};
+    int preview_count = 0;
     for (int preview = 0; preview < 11; ++preview) {
         const SDL_FRect card = analog_scope_group_rect(
             layout_state, preview, width, height, maximized);
         if (card.w <= 0.0f)
             break;
+        preview_cards[static_cast<std::size_t>(preview)] = card;
+        preview_columns[static_cast<std::size_t>(preview)] =
+            std::max(1, static_cast<int>(card.w));
+        ++preview_count;
+    }
+    thread_local std::array<std::vector<std::size_t>, 11> preview_points;
+    // Unchanged view (paused, frozen, or UI faster than ECU batches): the
+    // previous frame's indexed decimation of the preview cards is still exact.
+    struct PreviewKey {
+        const void *owner = nullptr;
+        std::uint64_t revision = 0;
+        std::size_t begin = 0;
+        std::size_t count = 0;
+        long long first_tick = 0;
+        long long last_tick = 0;
+        std::array<int, 11> columns{};
+        int card_count = -1;
+        bool operator==(const PreviewKey &) const = default;
+    };
+    thread_local PreviewKey previous_preview;
+    if (decimate.index) {
+        const PreviewKey key{history_source->owner,
+                             history_source->revision,
+                             decimate.begin,
+                             visible_samples,
+                             first_tick,
+                             view_end_tick,
+                             preview_columns,
+                             preview_count};
+        if (!(key == previous_preview)) {
+            for (int preview = 0; preview < preview_count; ++preview)
+                decimate(preview_columns[static_cast<std::size_t>(preview)],
+                         preview, 0,
+                         preview_points[static_cast<std::size_t>(preview)]);
+            previous_preview = key;
+        }
+    } else {
+        previous_preview = {};
+        decimate_preview_cards_single_pass(
+            visible_history, first_tick, view_end_tick, preview_columns,
+            preview_count, 247500LL, preview_points);
+    }
+    for (int preview = 0; preview < preview_count; ++preview) {
+        const SDL_FRect &card =
+            preview_cards[static_cast<std::size_t>(preview)];
         const bool selected = preview == group;
         SDL_SetRenderDrawColor(renderer, selected ? 34 : 16, selected ? 54 : 20,
                                selected ? 62 : 24, 255);
@@ -1277,37 +1818,35 @@ void draw_lab_analog_scope(
         const auto &instrument = analog_scope_instrument(preview, 0);
         const auto spec = display_profile(instrument, units);
         const auto transform = unit_transform(instrument, units);
-        const auto points = decimate_scope_samples(
-            history, first_tick, view_end_tick,
-            std::max(1, static_cast<int>(card.w)), 247500LL,
-            [preview](const ma17::EmulatorSnapshot &sample) {
-                return analog_scope_value(sample, preview, 0);
-            });
+        const double inv_span = 1.0 / (spec.maximum - spec.minimum);
+        const auto &points =
+            preview_points[static_cast<std::size_t>(preview)];
+        const bool is_adc = adc_scope_channel(preview, 0) >= 0;
+        SDL_SetRenderDrawColor(renderer, selected ? 99 : 113,
+                               selected ? 211 : 137, selected ? 220 : 146, 255);
         bool connected = false;
         SDL_FPoint previous{};
         long long previous_tick = 0;
         for (const std::size_t index : points) {
-            const auto &sample = history[index];
-            const auto raw = analog_scope_value(sample, preview, 0);
-            if (!raw) {
+            const auto &sample = visible_history[index];
+            double raw = 0.0;
+            if (!read_preview_channel_fast(sample, preview, raw)) {
                 connected = false;
                 continue;
             }
             const float fraction = static_cast<float>(std::clamp(
-                (*raw * transform.factor + transform.offset - spec.minimum) / (spec.maximum - spec.minimum), 0.0,
-                1.0));
+                (raw * transform.factor + transform.offset - spec.minimum) *
+                    inv_span,
+                0.0, 1.0));
             const SDL_FPoint point{
                 card.x + 3.0f +
                     (card.w - 6.0f) *
                         static_cast<float>(sample.tick - first_tick) /
                         static_cast<float>(visible_ticks),
                 card.y + card.h - 4.0f - fraction * (card.h - 22.0f)};
-            SDL_SetRenderDrawColor(renderer, selected ? 99 : 113,
-                                   selected ? 211 : 137, selected ? 220 : 146,
-                                   255);
             if (connected && sample.tick > previous_tick &&
                 sample.tick - previous_tick <= 247500LL) {
-                if (adc_scope_channel(preview, 0) >= 0) {
+                if (is_adc) {
                     batch.segment(previous.x, previous.y, point.x, previous.y);
                     batch.segment(point.x, previous.y, point.x, point.y);
                 } else {
@@ -1319,6 +1858,7 @@ void draw_lab_analog_scope(
             previous_tick = sample.tick;
             connected = true;
         }
+        batch.flush();
     }
     constexpr std::array<SDL_Color, 3> colors{
         {{200, 144, 232, 255}, kAccent, {249, 190, 96, 255}}};
@@ -1461,34 +2001,34 @@ void draw_lab_analog_scope(
             long long previous_tick = 0;
             SDL_FPoint previous{};
             std::size_t gap_count = 0;
-            auto selected = decimate_scope_samples(
-                history, first_tick, view_end_tick,
-                std::max(1, static_cast<int>(std::ceil(right - left))),
-                247500LL,
-                [group, signal](const ma17::EmulatorSnapshot &sample) {
-                    return analog_scope_value(sample, group, signal);
-                });
+            decimate(std::max(1, static_cast<int>(std::ceil(right - left))),
+                     group, signal, selected_scratch);
             if (group == 10 && signal == 1) {
-                for (std::size_t index = 1; index < history.size(); ++index) {
-                    const auto &before = history[index - 1];
-                    const auto &after = history[index];
-                    if (before.tick < first_tick ||
-                        after.tick > view_end_tick ||
-                        !before.throttle_available ||
+                for (std::size_t index = 1; index < visible_history.size();
+                     ++index) {
+                    const auto &before = visible_history[index - 1];
+                    const auto &after = visible_history[index];
+                    if (!before.throttle_available ||
                         !after.throttle_available ||
                         before.idle_contact_closed == after.idle_contact_closed)
                         continue;
-                    selected.push_back(index - 1);
-                    selected.push_back(index);
+                    selected_scratch.push_back(index - 1);
+                    selected_scratch.push_back(index);
                 }
-                std::sort(selected.begin(), selected.end());
-                selected.erase(std::unique(selected.begin(), selected.end()),
-                               selected.end());
+                std::sort(selected_scratch.begin(), selected_scratch.end());
+                selected_scratch.erase(
+                    std::unique(selected_scratch.begin(),
+                                selected_scratch.end()),
+                    selected_scratch.end());
             }
-            for (const std::size_t index : selected) {
-                const auto &sample = history[index];
+            const bool is_step_trace =
+                adc_scope_channel(group, signal) >= 0 ||
+                (group == 10 && signal == 1);
+            const double inv_span = 1.0 / (spec.maximum - spec.minimum);
+            for (const std::size_t index : selected_scratch) {
+                const auto &sample = visible_history[index];
                 const double value = value_of(sample, signal);
-                if (!std::isfinite(value)) {
+                if (!scope_value_is_finite(value)) {
                     if (has_previous) {
                         ++gap_count;
                         const float gap_x =
@@ -1501,9 +2041,8 @@ void draw_lab_analog_scope(
                     has_previous = false;
                     continue;
                 }
-                const float fraction = static_cast<float>(std::clamp(
-                    (value - spec.minimum) / (spec.maximum - spec.minimum), 0.0,
-                    1.0));
+                const float fraction = static_cast<float>(
+                    std::clamp((value - spec.minimum) * inv_span, 0.0, 1.0));
                 const SDL_FPoint point{
                     left + (right - left) *
                                static_cast<float>(sample.tick - first_tick) /
@@ -1513,8 +2052,7 @@ void draw_lab_analog_scope(
                     !has_previous || std::abs(point.x - previous.x) >= 4.0f;
                 if (has_previous && sample.tick > previous_tick &&
                     sample.tick - previous_tick <= 247500LL) {
-                    if (adc_scope_channel(group, signal) >= 0 ||
-                        (group == 10 && signal == 1)) {
+                    if (is_step_trace) {
                         batch.segment(previous.x, previous.y, point.x,
                                       previous.y);
                         batch.segment(point.x, previous.y, point.x, point.y);

@@ -131,6 +131,20 @@ class SimSession {
         // raw-history front are compacted to the archive in blocks, so the
         // cache stays bounded (~raw history + one block) for any window.
         long long archived_through_tick = 0;
+        // Bumped on every change other than an append. stable_prefix is the
+        // number of leading samples the latest bump left untouched (valid for
+        // readers whose revision is exactly revision - 1).
+        std::uint64_t revision = 0;
+        std::size_t stable_prefix = 0;
+        // Set when the latest bump replaced [stable_prefix, replaced_end) by
+        // replaced_count samples that are a tick-ordered subset of them.
+        bool replaced_subset = false;
+        std::size_t replaced_end = 0;
+        std::size_t replaced_count = 0;
+        // Compactions shrink the storage by a multiple of this when they can
+        // (lab::kScopeChunkSize divides it), so the scope's chunked index keeps
+        // the summaries of the samples that only moved.
+        static constexpr std::size_t kSpliceAlign = 64;
         std::vector<ma17::EmulatorSnapshot> archive_scratch;
     };
     // The view stays valid until this reader next updates its own cache.

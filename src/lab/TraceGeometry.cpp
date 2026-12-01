@@ -6,17 +6,20 @@
 namespace lab {
 namespace {
 
-struct Vec {
-    float x = 0.0f;
-    float y = 0.0f;
-};
+using Vec = TraceMeshVec;
 
+// Writes batches into scratch.batches[0, batch_count), reusing the vertex and
+// index storage of batches left over from earlier builds.
 class Builder {
   public:
-    std::vector<TraceBatch> finish() {
-        if (!current_.indices.empty())
-            batches_.push_back(std::move(current_));
-        return std::move(batches_);
+    explicit Builder(TraceMeshScratch &scratch) : scratch_(scratch) {
+        scratch_.batch_count = 0;
+        acquire();
+    }
+
+    void finish() {
+        if (!current().indices.empty())
+            ++scratch_.batch_count;
     }
 
     // Starts a strip with its first left/right pair.
@@ -27,13 +30,13 @@ class Builder {
 
     // Extends the current strip by one left/right pair (one quad).
     void push_pair(const TracePoint &left, const TracePoint &right) {
-        if (current_.vertices.size() + 2U > kMaxBatchVertices) {
+        if (current().vertices.size() + 2U > kMaxBatchVertices) {
             // Seamless split: the new batch repeats the previous pair.
             const TracePoint last_left = last_left_;
             const TracePoint last_right = last_right_;
             const bool had_pair = has_pair_;
-            batches_.push_back(std::move(current_));
-            current_ = {};
+            ++scratch_.batch_count;
+            acquire();
             if (had_pair)
                 add_vertices(last_left, last_right, false);
         }
@@ -41,38 +44,50 @@ class Builder {
     }
 
     void bevel(const TracePoint &a, const TracePoint &b, const TracePoint &c) {
-        if (current_.vertices.size() + 3U > kMaxBatchVertices) {
-            batches_.push_back(std::move(current_));
-            current_ = {};
+        if (current().vertices.size() + 3U > kMaxBatchVertices) {
+            ++scratch_.batch_count;
+            acquire();
             has_pair_ = false;
         }
-        const auto base = static_cast<std::uint32_t>(current_.vertices.size());
-        current_.vertices.push_back(a);
-        current_.vertices.push_back(b);
-        current_.vertices.push_back(c);
-        current_.indices.insert(current_.indices.end(),
-                                {base, base + 1U, base + 2U});
+        auto &batch = current();
+        const auto base = static_cast<std::uint32_t>(batch.vertices.size());
+        batch.vertices.push_back(a);
+        batch.vertices.push_back(b);
+        batch.vertices.push_back(c);
+        batch.indices.insert(batch.indices.end(),
+                             {base, base + 1U, base + 2U});
         has_pair_ = false; // the strip continues with a fresh pair
     }
 
   private:
+    TraceBatch &current() { return scratch_.batches[scratch_.batch_count]; }
+
+    // Makes batches[batch_count] an empty batch, keeping its capacity.
+    void acquire() {
+        if (scratch_.batches.size() <= scratch_.batch_count)
+            scratch_.batches.emplace_back();
+        auto &batch = current();
+        batch.vertices.clear();
+        batch.indices.clear();
+    }
+
     void add_vertices(const TracePoint &left, const TracePoint &right,
                       bool connect) {
-        const auto base = static_cast<std::uint32_t>(current_.vertices.size());
-        current_.vertices.push_back(left);
-        current_.vertices.push_back(right);
+        auto &batch = current();
+        const auto base = static_cast<std::uint32_t>(batch.vertices.size());
+        batch.vertices.push_back(left);
+        batch.vertices.push_back(right);
         if (connect) {
             const std::uint32_t pl = base - 2U, pr = base - 1U;
-            current_.indices.insert(current_.indices.end(),
-                                    {pl, pr, base, pr, base + 1U, base});
+            batch.indices.insert(batch.indices.end(),
+                                 {pl, pr, base, pr, base + 1U, base});
         }
         last_left_ = left;
         last_right_ = right;
         has_pair_ = true;
     }
 
-    std::vector<TraceBatch> batches_;
-    TraceBatch current_;
+    TraceMeshScratch &scratch_;
     TracePoint last_left_, last_right_;
     bool has_pair_ = false;
 };
@@ -83,16 +98,16 @@ TracePoint offset(const TracePoint &p, const Vec &n, float scale) {
 
 } // namespace
 
-std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> input,
-                                         const TraceStyle &style) {
+void build_trace_mesh_into(std::span<const TracePoint> input,
+                           const TraceStyle &style, TraceMeshScratch &scratch) {
     const float width =
         std::isfinite(style.width) && style.width > 0.0f ? style.width : 1.0f;
     const float half = 0.5f * width;
     const float limit = std::max(
         1.0f, std::isfinite(style.miter_limit) ? style.miter_limit : 4.0f);
 
-    std::vector<TracePoint> points;
-    points.reserve(input.size());
+    auto &points = scratch.points;
+    points.clear();
     for (const TracePoint &p : input) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y))
             continue;
@@ -100,7 +115,7 @@ std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> input,
             continue;
         points.push_back(p);
     }
-    Builder builder;
+    Builder builder(scratch);
     if (points.empty())
         return builder.finish();
     if (points.size() == 1) {
@@ -111,11 +126,16 @@ std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> input,
     }
 
     const std::size_t segments = points.size() - 1U;
-    std::vector<Vec> direction(segments), normal(segments);
+    auto &direction = scratch.direction;
+    auto &normal = scratch.normal;
+    direction.resize(segments);
+    normal.resize(segments);
     for (std::size_t i = 0; i < segments; ++i) {
         const float dx = points[i + 1U].x - points[i].x;
         const float dy = points[i + 1U].y - points[i].y;
-        const float length = std::hypot(dx, dy);
+        // Screen-space coordinates (|d| < ~1e4 px): no overflow/underflow
+        // risk, so a single sqrtss replaces the hypotf library call.
+        const float length = std::sqrt(dx * dx + dy * dy);
         direction[i] = {dx / length, dy / length};
         normal[i] = {-direction[i].y, direction[i].x};
     }
@@ -127,7 +147,7 @@ std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> input,
         const Vec &n0 = normal[i - 1U];
         const Vec &n1 = normal[i];
         const Vec m{n0.x + n1.x, n0.y + n1.y};
-        const float m_length = std::hypot(m.x, m.y);
+        const float m_length = std::sqrt(m.x * m.x + m.y * m.y); // |m| <= 2
         const float cos_half =
             0.5f * m_length; // cos(theta / 2), |n0| = |n1| = 1
         if (cos_half >= 1.0f / limit) {
@@ -150,7 +170,15 @@ std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> input,
     const std::size_t last = points.size() - 1U;
     builder.push_pair(offset(points[last], normal[segments - 1U], half),
                       offset(points[last], normal[segments - 1U], -half));
-    return builder.finish();
+    builder.finish();
+}
+
+std::vector<TraceBatch> build_trace_mesh(std::span<const TracePoint> input,
+                                         const TraceStyle &style) {
+    TraceMeshScratch scratch;
+    build_trace_mesh_into(input, style, scratch);
+    scratch.batches.resize(scratch.batch_count);
+    return std::move(scratch.batches);
 }
 
 } // namespace lab

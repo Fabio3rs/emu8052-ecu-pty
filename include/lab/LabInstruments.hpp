@@ -12,6 +12,7 @@
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <span>
@@ -28,6 +29,20 @@ struct ScopeAxisRange {
     double maximum = 0.0;
 };
 using ScopeAxisRanges = std::array<ScopeAxisRange, 2>;
+
+// Storage that an analog scope history span views into, plus its mutation
+// history (see SimSession::SnapshotWindowCache). Lets the scope keep a chunked
+// extrema index of the storage across frames instead of rescanning the window.
+struct AnalogScopeHistorySource {
+    std::span<const ma17::EmulatorSnapshot> storage;
+    const void *owner = nullptr;
+    std::uint64_t revision = 0;
+    std::size_t stable_prefix = 0;
+    // See SimSession::SnapshotWindowCache::replaced_*.
+    bool replaced_subset = false;
+    std::size_t replaced_end = 0;
+    std::size_t replaced_count = 0;
+};
 
 struct TrendPoint {
     long long tick = 0;
@@ -53,7 +68,8 @@ void draw_lab_analog_scope(
     long long trigger_tick, const char *trigger_status,
     std::size_t raw_evicted = 0, std::size_t archive_evicted = 0,
     bool maximized = false, DisplayUnits units = DisplayUnits::Metric,
-    int focus_cylinder = 0, const ScopeAxisRanges *fitted_axes = nullptr);
+    int focus_cylinder = 0, const ScopeAxisRanges *fitted_axes = nullptr,
+    const AnalogScopeHistorySource *history_source = nullptr);
 
 std::optional<ScopeAxisRanges>
 fit_analog_scope_axes(std::span<const ma17::EmulatorSnapshot> history,
