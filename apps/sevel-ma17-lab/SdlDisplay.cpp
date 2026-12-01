@@ -44,6 +44,7 @@
 #include "lab/SevelInstrumentProfile.hpp"
 #include "lab/SevelTransmission.hpp"
 #include "lab/SimSession.hpp"
+#include "lab/ScopeExtremaIndex.hpp"
 
 #include "gauge.h"
 #include "gear_card_layout.h"
@@ -3558,6 +3559,13 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
             }
             const auto retention = session ? session->snapshot_retention()
                                            : SimSession::SnapshotRetention{};
+            // analog_history views analog_cache.samples unless a held
+            // (trigger) copy is shown; the scope checks the containment.
+            const AnalogScopeHistorySource analog_source{
+                analog_cache.samples,         &analog_cache,
+                analog_cache.revision,        analog_cache.stable_prefix,
+                analog_cache.replaced_subset, analog_cache.replaced_end,
+                analog_cache.replaced_count};
             draw_lab_analog_scope(
                 layout_in_force(), screen, font, static_cast<int>(scene_width),
                 height, analog_scope_displayed, analog_history, analog_group,
@@ -3568,7 +3576,8 @@ bool show_sdl_display(const ma17::EmulatorSnapshot &snapshot, int frame_limit,
                 trigger_status, retention.raw_evicted,
                 retention.archive_evicted, scope_maximized, display_units,
                 focus_cylinder,
-                fitted_scope_axes ? &*fitted_scope_axes : nullptr);
+                fitted_scope_axes ? &*fitted_scope_axes : nullptr,
+                session ? &analog_source : nullptr);
         } else
             draw_lab_scope(
                 layout_in_force(), screen, font, static_cast<int>(scene_width),

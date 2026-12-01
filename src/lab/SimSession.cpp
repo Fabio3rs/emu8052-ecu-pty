@@ -629,6 +629,11 @@ SimSession::snapshot_window(long long first_tick, SnapshotWindowCache &cache) co
     const auto tick_less = [](const auto &s, long long tick) {
         return s.tick < tick;
     };
+    const auto bump = [&cache](std::size_t stable_prefix) {
+        ++cache.revision;
+        cache.stable_prefix = stable_prefix;
+        cache.replaced_subset = false;
+    };
     auto &samples = cache.samples;
     std::ptrdiff_t compact_begin = 0;
     std::ptrdiff_t compact_end = 0;
@@ -646,6 +651,7 @@ SimSession::snapshot_window(long long first_tick, SnapshotWindowCache &cache) co
             cache.archived_through_tick =
                 snapshot_history_.empty() ? std::numeric_limits<long long>::min()
                                           : snapshot_history_.front().tick;
+            bump(0);
         } else if (!snapshot_history_.empty()) {
             const auto next = std::upper_bound(
                 snapshot_history_.begin(), snapshot_history_.end(),
@@ -703,12 +709,17 @@ SimSession::snapshot_window(long long first_tick, SnapshotWindowCache &cache) co
             samples.insert(samples.begin() + compact_begin, archived.begin(),
                            archived.end());
         }
+        bump(static_cast<std::size_t>(compact_begin));
+        cache.replaced_subset = subset;
+        cache.replaced_end = static_cast<std::size_t>(compact_end);
+        cache.replaced_count = archived.size();
     }
     const auto first =
         std::lower_bound(samples.begin(), samples.end(), first_tick, tick_less);
     // Compact occasionally so advancing a scope by one sample doesn't move its entire history.
     if (first - samples.begin() > samples.end() - first) {
         samples.erase(samples.begin(), first);
+        bump(0);
         return samples;
     }
     return {first, samples.end()};
