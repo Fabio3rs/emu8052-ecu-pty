@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace lab {
@@ -17,7 +18,7 @@ class StreamingAudio {
     StreamingAudio &operator=(const StreamingAudio &) = delete;
 
     std::vector<std::int16_t>
-    render_until(const std::vector<ma17::EmulatorEvent> &events,
+    render_until(std::span<const ma17::EmulatorEvent> events,
                  long long stop_tick, std::size_t event_base_index = 0);
     void seek_to(long long tick, std::size_t next_event_index);
 

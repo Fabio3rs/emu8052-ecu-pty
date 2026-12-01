@@ -45,7 +45,7 @@ void StreamingAudio::seek_to(long long tick, std::size_t next_event_index) {
 }
 
 std::vector<std::int16_t>
-StreamingAudio::render_until(const std::vector<ma17::EmulatorEvent> &events,
+StreamingAudio::render_until(std::span<const ma17::EmulatorEvent> events,
                              long long stop_tick,
                              std::size_t event_base_index) {
     if (stop_tick <= 0)

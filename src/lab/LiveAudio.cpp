@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <span>
 #include <stdexcept>
 
 namespace lab {
@@ -54,8 +55,8 @@ void SDLCALL LiveAudio::on_stream_get(void *userdata, SDL_AudioStream *,
 void LiveAudio::run() {
     using namespace std::chrono_literals;
     StreamingAudio source;
+    EventMirror events;
     long long last_audio_tick = 0;
-    std::size_t cursor = 0;
     bool was_active = false;
     bool had_output = false;
     bool device_started = false;
@@ -100,18 +101,21 @@ void LiveAudio::run() {
             else
                 ++write_errors_;
         }
+        // Incremental mirror of the event ring: copies only the events appended
+        // since the previous iteration (a full copy, into the already reserved
+        // buffer, only after falling behind the ring, e.g. after a long pause).
+        session_.update_event_mirror(events);
+        const std::span<const ma17::EmulatorEvent> window = events.events();
         if (!was_active) {
-            const EventWindow window = session_.event_window();
-            // The event copy may advance beyond the separately read snapshot.
+            // The mirror may advance beyond the separately read snapshot.
             const auto first_future = std::upper_bound(
-                window.events.begin(), window.events.end(), snapshot.tick,
+                window.begin(), window.end(), snapshot.tick,
                 [](long long tick, const ma17::EmulatorEvent &event) {
                     return tick < event.tick;
                 });
-            cursor = window.base_index + static_cast<std::size_t>(
-                                            first_future -
-                                            window.events.begin());
-            source.seek_to(snapshot.tick, cursor);
+            source.seek_to(snapshot.tick,
+                           events.base_index + static_cast<std::size_t>(
+                                                   first_future - window.begin()));
             last_audio_tick = snapshot.tick;
             was_active = true;
             suspended_.store(false);
@@ -119,26 +123,23 @@ void LiveAudio::run() {
         if (snapshot.tick > last_audio_tick) {
             constexpr long long max_gap_ticks = 495000;
             if (snapshot.tick - last_audio_tick > max_gap_ticks) {
-                const EventWindow window = session_.event_window();
                 const long long start_tick = snapshot.tick - max_gap_ticks / 2;
                 const auto first = std::lower_bound(
-                    window.events.begin(), window.events.end(), start_tick,
+                    window.begin(), window.end(), start_tick,
                     [](const ma17::EmulatorEvent &event, long long tick) {
                         return event.tick < tick;
                     });
-                cursor = window.base_index +
-                         static_cast<std::size_t>(
-                             first - window.events.begin());
-                source.seek_to(start_tick, cursor);
+                source.seek_to(start_tick,
+                               events.base_index + static_cast<std::size_t>(
+                                                       first - window.begin()));
                 dropped_.fetch_add(static_cast<unsigned long long>(
                     (snapshot.tick - last_audio_tick - max_gap_ticks / 2) *
                     44100 / 990000));
             }
-            const auto delta = session_.events_since(cursor);
-            const std::size_t base = std::max(cursor, delta.base_index);
-            cursor = delta.next_index;
-            const auto pcm = source.render_until(delta.events, snapshot.tick,
-                                                 base);
+            // render_until resumes at its own event index (clamped to the
+            // mirror's base when the ring overwrote unread events).
+            const auto pcm =
+                source.render_until(window, snapshot.tick, events.base_index);
             const int queued = SDL_GetAudioStreamQueued(stream_);
             bool queue_ready = queued >= 0;
             if (queued < 0) {
