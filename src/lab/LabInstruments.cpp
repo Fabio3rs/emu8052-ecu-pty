@@ -13,6 +13,7 @@
 #include "gauge.h"
 #include "geometry_generator.h"
 #include "lab/DigitalPulseMeasurements.hpp"
+#include "lab/EventRange.hpp"
 #include "lab/FontRenderer.hpp"
 #include "lab/LabLayout.hpp"
 #include "lab/ScopeCursor.hpp"
@@ -744,6 +745,8 @@ void draw_lab_scope(
                   {184, 210, 140, 255}, scale);
     }
     const long long first_tick = tick - span;
+    // Only the events on screen (the ring holds up to 65 536).
+    const auto visible_events = events_in_tick_range(events, first_tick, tick);
     const auto x_for_tick = [first_tick, span, left, right](long long at) {
         return left + (right - left) * static_cast<float>(at - first_tick) /
                           static_cast<float>(span);
@@ -846,22 +849,26 @@ void draw_lab_scope(
         bool high = false;
         bool known = false;
         const auto measurements = measure_digital_pulses(
-            events, static_cast<unsigned>(channel), first_tick, tick);
+            visible_events, static_cast<unsigned>(channel), first_tick, tick);
         std::vector<SDL_FPoint> trace;
         trace.reserve(128);
         std::vector<SDL_FRect> high_rects;
         high_rects.reserve(32);
         float high_start_x = -1.0f;
 
-        for (const auto &event : events) {
-            if (!matches(event) || event.tick > tick)
+        // Level entering the window: the latest matching edge before it.
+        // (Pointers: both spans view the same array.)
+        const auto rend = std::make_reverse_iterator(events.data());
+        const auto before = std::find_if(
+            std::make_reverse_iterator(visible_events.data()), rend, matches);
+        if (before != rend) {
+            high = before->high;
+            known = true;
+            high_start_x = high ? left : -1.0f;
+        }
+        for (const auto &event : visible_events) {
+            if (!matches(event))
                 continue;
-            if (event.tick < first_tick) {
-                high = event.high;
-                known = true;
-                high_start_x = high ? left : -1.0f;
-                continue;
-            }
             if (!known) {
                 const float x = x_for_tick(event.tick);
                 high = event.high;
@@ -1006,9 +1013,7 @@ void draw_lab_scope(
                   {145, 177, 190, 255}, 0.85f * scale);
         font.draw(renderer, 24.0f, top + panel_height - 22.0f, "BURN !MISS",
                   {145, 177, 190, 255}, 0.85f * scale);
-        for (const auto &event : events) {
-            if (event.tick < first_tick || event.tick > tick)
-                continue;
+        for (const auto &event : visible_events) {
             const float x = x_for_tick(event.tick);
             if (event.type == ma17::EmulatorEventType::Spark &&
                 event.pair_index < 2) {
