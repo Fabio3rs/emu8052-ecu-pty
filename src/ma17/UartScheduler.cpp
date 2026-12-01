@@ -166,7 +166,11 @@ void UartScheduler::tick(em8051 *cpu, long long current_tick) {
             break;
 
         default:
+#if defined(_MSC_VER)
+            __assume(0);
+#else
             __builtin_unreachable();
+#endif
         }
     }
 }

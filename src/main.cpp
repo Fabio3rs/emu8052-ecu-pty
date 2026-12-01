@@ -18,7 +18,12 @@
 
 extern "C" {
 #include <signal.h>
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 }
 
 #include "CrankshaftSimulator.hpp"
@@ -501,7 +506,9 @@ int ma17::run_cli(int argc, char **argv, RunObserver observer) {
 
     // Loop principal: step e serviço de UART
     signal(SIGINT, sigint_handler);
+#ifdef SIGUSR1
     signal(SIGUSR1, sigusr1_handler);
+#endif
 
     ma17::diagnostic_log(stderr, "[DEBUG] Iniciando loop principal de emulação...\n");
     ma17::diagnostic_log(stderr,

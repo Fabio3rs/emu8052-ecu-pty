@@ -2,13 +2,43 @@
 #include "ma17/Diagnostics.hpp"
 
 #include <cstdio>
-#include <fcntl.h>
 #include <iostream>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <pty.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 namespace ma17 {
+
+#ifdef _WIN32
+PtyBridge::~PtyBridge() = default;
+
+bool PtyBridge::ignore_parmark() {
+    if (last_tx_time == std::chrono::steady_clock::time_point{})
+        return false;
+    return last_tx_time + std::chrono::milliseconds(1000) >
+           std::chrono::steady_clock::now();
+}
+
+bool PtyBridge::is_receiving_packets() {
+    if (last_tx_time == std::chrono::steady_clock::time_point{})
+        return false;
+    return last_tx_time + std::chrono::milliseconds(800) >
+           std::chrono::steady_clock::now();
+}
+
+bool PtyBridge::open_pty_4800_8N1() {
+    // No Linux PTY on Windows; keep simulation running without a serial PTY bridge.
+    return true;
+}
+void PtyBridge::tx(unsigned char) {
+    last_tx_time = std::chrono::steady_clock::now();
+}
+void PtyBridge::read_and_process() {}
+void PtyBridge::process_byte(unsigned char) {}
+#else
 
 PtyBridge::~PtyBridge() {
     if (mfd >= 0)
@@ -204,5 +234,6 @@ void PtyBridge::process_byte(unsigned char byte) {
         break_detect_idx = 0;
     }
 }
+#endif
 
 } // namespace ma17

@@ -9,11 +9,13 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#ifndef _WIN32
 #include <fcntl.h>
-#include <optional>
-#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace lab {
@@ -155,6 +157,14 @@ struct DynoSweepState {
 // A child process whose stdout is read without blocking.
 class ChildProcess {
   public:
+#ifdef _WIN32
+    ~ChildProcess() = default;
+    bool start(const std::vector<std::string> &) { return false; }
+    std::vector<std::string> poll_lines() { return {}; }
+    bool exited() { return true; }
+    void terminate() {}
+    bool active() const { return false; }
+#else
     ~ChildProcess() { terminate(); }
 
     bool start(const std::vector<std::string> &argv) {
@@ -241,6 +251,7 @@ class ChildProcess {
     pid_t pid_ = -1;
     int fd_ = -1;
     std::string buffer_;
+#endif
 };
 
 } // namespace lab
