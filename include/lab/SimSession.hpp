@@ -108,6 +108,12 @@ class SimSession {
         long long first_tick = 0;
         const SimSession *session = nullptr;
         std::size_t generation = 0;
+        // Samples with tick < archived_through_tick are already in archive
+        // (decimated extrema) form; raw samples from there up to the session's
+        // raw-history front are compacted to the archive in blocks, so the
+        // cache stays bounded (~raw history + one block) for any window.
+        long long archived_through_tick = 0;
+        std::vector<ma17::EmulatorSnapshot> archive_scratch;
     };
     // The view stays valid until this reader next updates its own cache.
     std::span<const ma17::EmulatorSnapshot>
@@ -156,6 +162,9 @@ class SimSession {
     ma17::EmulatorSnapshot snapshot_{};
     ma17::EmulatorSnapshot capture_snapshot_{};
     std::deque<ma17::EmulatorSnapshot> snapshot_history_;
+    void copy_snapshot_window_locked(
+        long long first_tick,
+        std::vector<ma17::EmulatorSnapshot> &result) const;
     std::vector<ma17::EmulatorSnapshot> copy_snapshot_window_locked(long long first_tick) const;
     std::size_t history_generation_ = 0;
     std::deque<ma17::EmulatorSnapshot> snapshot_archive_;

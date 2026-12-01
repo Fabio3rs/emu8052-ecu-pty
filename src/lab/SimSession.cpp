@@ -578,51 +578,134 @@ SimSession::snapshot_window(long long first_tick) const {
     return copy_snapshot_window_locked(first_tick);
 }
 
-std::vector<ma17::EmulatorSnapshot>
-SimSession::copy_snapshot_window_locked(long long first_tick) const {
-    std::vector<ma17::EmulatorSnapshot> result;
+void SimSession::copy_snapshot_window_locked(
+    long long first_tick,
+    std::vector<ma17::EmulatorSnapshot> &result) const {
+    result.clear();
+    auto archive_first = snapshot_archive_.end();
+    auto archive_end = snapshot_archive_.end();
     if (!snapshot_archive_.empty() && !snapshot_history_.empty()) {
-        const auto archive_first = std::lower_bound(
+        archive_first = std::lower_bound(
             snapshot_archive_.begin(), snapshot_archive_.end(), first_tick,
             [](const auto &sample, long long tick) {
                 return sample.tick < tick;
             });
-        const auto archive_end =
+        archive_end =
             std::lower_bound(archive_first, snapshot_archive_.end(),
                              snapshot_history_.front().tick,
                              [](const auto &sample, long long tick) {
                                  return sample.tick < tick;
                              });
-        result.insert(result.end(), archive_first, archive_end);
     }
     const auto first = std::lower_bound(
         snapshot_history_.begin(), snapshot_history_.end(), first_tick,
         [](const ma17::EmulatorSnapshot &sample, long long tick) {
             return sample.tick < tick;
         });
-    result.insert(result.end(), first, snapshot_history_.end());
+    const std::size_t archive_count =
+        static_cast<std::size_t>(archive_end - archive_first);
+    const std::size_t history_count =
+        static_cast<std::size_t>(snapshot_history_.end() - first);
+    result.reserve(archive_count + history_count);
+    if (archive_count > 0)
+        result.insert(result.end(), archive_first, archive_end);
+    if (history_count > 0)
+        result.insert(result.end(), first, snapshot_history_.end());
+}
+
+std::vector<ma17::EmulatorSnapshot>
+SimSession::copy_snapshot_window_locked(long long first_tick) const {
+    std::vector<ma17::EmulatorSnapshot> result;
+    copy_snapshot_window_locked(first_tick, result);
     return result;
 }
 
 std::span<const ma17::EmulatorSnapshot>
 SimSession::snapshot_window(long long first_tick, SnapshotWindowCache &cache) const {
-    std::lock_guard lock(mutex_);
+    // Raw samples older than the raw history are compacted to their archive
+    // form once this many accumulate (~4 s at 2 kHz), bounding the cache to
+    // about raw history (16384) + this block + the archived prefix.
+    constexpr std::ptrdiff_t kCompactBlock = 8192;
+    const auto tick_less = [](const auto &s, long long tick) {
+        return s.tick < tick;
+    };
     auto &samples = cache.samples;
-    const bool needs_archive = snapshot_retention_.raw_evicted && !snapshot_history_.empty() &&
-                               first_tick < snapshot_history_.front().tick;
-    if (cache.session != this || cache.generation != history_generation_ ||
-        first_tick < cache.first_tick || samples.empty() || needs_archive) {
-        samples = copy_snapshot_window_locked(first_tick);
-        cache.session = this;
-        cache.generation = history_generation_;
-    } else {
-        const auto next = std::upper_bound(snapshot_history_.begin(), snapshot_history_.end(),
-            samples.back().tick, [](long long tick, const auto &s) { return tick < s.tick; });
-        samples.insert(samples.end(), next, snapshot_history_.end());
+    std::ptrdiff_t compact_begin = 0;
+    std::ptrdiff_t compact_end = 0;
+    {
+        std::lock_guard lock(mutex_);
+        const bool behind_raw_history =
+            !samples.empty() && !snapshot_history_.empty() &&
+            samples.back().tick < snapshot_history_.front().tick;
+        if (cache.session != this || cache.generation != history_generation_ ||
+            first_tick < cache.first_tick || samples.empty() ||
+            behind_raw_history) {
+            copy_snapshot_window_locked(first_tick, samples);
+            cache.session = this;
+            cache.generation = history_generation_;
+            cache.archived_through_tick =
+                snapshot_history_.empty() ? std::numeric_limits<long long>::min()
+                                          : snapshot_history_.front().tick;
+        } else if (!snapshot_history_.empty()) {
+            const auto next = std::upper_bound(
+                snapshot_history_.begin(), snapshot_history_.end(),
+                samples.back().tick,
+                [](long long tick, const auto &s) { return tick < s.tick; });
+            if (next != snapshot_history_.end())
+                samples.insert(samples.end(), next, snapshot_history_.end());
+            // Archive buckets are final only once flushed from pending.
+            long long archive_limit = snapshot_history_.front().tick;
+            if (!archive_pending_.empty())
+                archive_limit =
+                    std::min(archive_limit, archive_pending_.front().tick);
+            if (archive_limit > cache.archived_through_tick) {
+                compact_begin =
+                    std::lower_bound(samples.begin(), samples.end(),
+                                     cache.archived_through_tick, tick_less) -
+                    samples.begin();
+                compact_end = std::lower_bound(samples.begin() + compact_begin,
+                                               samples.end(), archive_limit,
+                                               tick_less) -
+                              samples.begin();
+                if (compact_end - compact_begin > kCompactBlock) {
+                    // Only the (few) archive entries are copied under the lock.
+                    const auto from = std::lower_bound(
+                        snapshot_archive_.begin(), snapshot_archive_.end(),
+                        samples[static_cast<std::size_t>(compact_begin)].tick,
+                        tick_less);
+                    const auto to = std::lower_bound(
+                        from, snapshot_archive_.end(), archive_limit, tick_less);
+                    cache.archive_scratch.assign(from, to);
+                    cache.archived_through_tick = archive_limit;
+                } else {
+                    compact_begin = compact_end = 0;
+                }
+            }
+        }
     }
     cache.first_tick = first_tick;
-    const auto first = std::lower_bound(samples.begin(), samples.end(), first_tick,
-        [](const auto &s, long long tick) { return s.tick < tick; });
+    if (compact_end > compact_begin) {
+        // Outside the lock: replace the raw block by its archive extrema. The
+        // archive entries are a subset of these raw samples, so the block only
+        // shrinks and the result equals snapshot_window(first_tick) up to the
+        // raw history front.
+        const auto &archived = cache.archive_scratch;
+        const auto block = compact_end - compact_begin;
+        const bool subset =
+            static_cast<std::ptrdiff_t>(archived.size()) <= block;
+        if (subset) {
+            const auto out = std::copy(archived.begin(), archived.end(),
+                                       samples.begin() + compact_begin);
+            samples.erase(out, samples.begin() + compact_end);
+        } else {
+            samples.erase(samples.begin() + compact_begin,
+                          samples.begin() + compact_end);
+            samples.insert(samples.begin() + compact_begin, archived.begin(),
+                           archived.end());
+        }
+    }
+    const auto first =
+        std::lower_bound(samples.begin(), samples.end(), first_tick, tick_less);
     // Compact occasionally so advancing a scope by one sample doesn't move its entire history.
     if (first - samples.begin() > samples.end() - first) {
         samples.erase(samples.begin(), first);
